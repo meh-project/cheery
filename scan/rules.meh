@@ -424,6 +424,21 @@ fn buildContentRules() []ContentRule
 	))
 
 	append(rules, new ContentRule(
+		"LEAK-SSH-TARGET",
+		"Hardcoded SSH/SCP/Rsync Username or Target",
+		CatInfoLeak,
+		SevMedium,
+		ConfMedium,
+		"((ssh|scp|sftp|rsync)[ \t]+([^ \t\r\n]+[ \t]+)*[A-Za-z0-9._-]+@[A-Za-z0-9.-]+|(ssh_user|remote_user|deploy_user)[ \t]*[:=][ \t]*[\"']?[A-Za-z0-9._-]+[\"']?)",
+		["ssh", "scp", "sftp", "rsync", "ssh_user", "remote_user", "deploy_user"],
+		true,
+		false,
+		true,
+		"Hardcoded SSH username or remote target leaks operator account names and server endpoints.",
+		"Move the SSH username and host to an environment variable, a `~/.ssh/config` alias, or a gitignored local deployment config."
+	))
+
+	append(rules, new ContentRule(
 		"LEAK-PRIVATE-IP",
 		"Hardcoded Private Network IP Address",
 		CatInfoLeak,

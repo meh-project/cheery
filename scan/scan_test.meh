@@ -279,5 +279,29 @@ fn testAuditRegressions(t:test.Tester)
 	updated, _ = os.Readfile(singleFile)
 	t.equalStr(updated, "DIR=~/app\n", "single-file content updated cleanly")
 
+	// 4. Service/system home paths (e.g. /home/www/) suppressed by default;
+	// personal home paths in non-shell configs flagged as manual (no ~/ auto-fix);
+	// personal SSH targets flagged while git@github.com / root@host suppressed.
+	cfgDir = makeTempTestDir("homepaths")
+	os.Writefile(filepath.Join2(cfgDir, "deploy.conf"), "webroot = /home/www/site\ngit_dir = /home/git/repos\nshared = /Users/Shared/data\nssh_user = jdoe\n")
+	os.Writefile(filepath.Join2(cfgDir, "personal.conf"), "src = /Users/jdoe/work\n")
+	os.Writefile(filepath.Join2(cfgDir, "sync.sh"), "rsync -avz ./ jdoe@web01.myorg.net:/home/www/site\nssh git@github.com\n")
+
+	hpOpts = new ScanOptions
+	hpOpts.root = cfgDir
+	hpOpts.noGit = true
+	hpRes, hpe = ScanDirectory(hpOpts)
+	t.expect(hpe == nil, "homepaths scan succeeded")
+	t.equal(len(hpRes.findings), 3, "system paths & git@github.com suppressed; personal path + 2 personal SSH targets flagged")
+	t.expect(hasRule(hpRes.findings, "LEAK-SSH-TARGET"), "personal SSH username and rsync target detected")
+	for f = hpRes.findings
+	{
+		if f.path == "personal.conf"
+		{
+			t.expect(!f.canAutoFix(), "non-shell config file must not auto-rewrite to ~/")
+		}
+	}
+	removeTempTestDir(cfgDir)
+
 	removeTempTestDir(dir)
 }

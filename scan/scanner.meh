@@ -258,6 +258,16 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 					result.suppressedCount += 1
 					continue
 				}
+				if rule.id == "LEAK-HOME-PATH" and !opts.strict and isSystemOrGenericHomePath(rawMatch)
+				{
+					result.suppressedCount += 1
+					continue
+				}
+				if rule.id == "LEAK-SSH-TARGET" and !opts.strict and isBenignSSHTarget(rawMatch)
+				{
+					result.suppressedCount += 1
+					continue
+				}
 				if rule.id == "LEAK-PRIVATE-IP" and isDocOrExampleIP(rawMatch)
 				{
 					result.suppressedCount += 1
@@ -300,10 +310,13 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 					{
 						f.snippet = str(strbytes(f.snippet), 0, 117) + "..."
 					}
-					f.fixKind = FixReplaceLine
-					f.fixSummary = "Replace hardcoded home directory '" + rawMatch + "' with '~/'"
-					f.fixTarget = rawMatch
-					f.fixReplacement = "~/"
+					if isShellScriptPath(rel)
+					{
+						f.fixKind = FixReplaceLine
+						f.fixSummary = "Replace hardcoded home directory '" + rawMatch + "' with '~/'"
+						f.fixTarget = rawMatch
+						f.fixReplacement = "~/"
+					}
 				}
 
 				result.addFinding(f)
