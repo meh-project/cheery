@@ -87,6 +87,7 @@ class Finding
 	fixSummary:string
 	fixTarget:string
 	fixReplacement:string
+	fixed:bool
 
 	fn init()
 	{
@@ -105,6 +106,7 @@ class Finding
 		self.fixSummary = ""
 		self.fixTarget = ""
 		self.fixReplacement = ""
+		self.fixed = false
 	}
 
 	fn canAutoFix() bool

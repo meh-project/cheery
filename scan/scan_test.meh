@@ -213,3 +213,71 @@ fn testAutoFixes(t:test.Tester)
 
 	removeTempTestDir(dir)
 }
+
+fn testAuditRegressions(t:test.Tester)
+{
+	// 1. URL credential redaction, query/fragment stripping, and branch validation.
+	t.equalStr(
+		SanitiseURLForDisplay("https://alice:s3cr3t@github.com/org/repo"),
+		"https://****@github.com/org/repo",
+		"embedded credentials in URL redacted for display"
+	)
+	t.equalStr(
+		SanitiseURLForDisplay("https://github.com/org/repo"),
+		"https://github.com/org/repo",
+		"clean URL unchanged"
+	)
+	u3, b3 = parseGitTarget("https://github.com/org/repo/tree/main?tab=readme-ov-file#top")
+	t.equalStr(u3, "https://github.com/org/repo", "query and fragment stripped from URL")
+	t.equalStr(b3, "main", "branch parsed cleanly after stripping query/fragment")
+	t.expect(!isSafeGitBranch("-evil"), "branch starting with dash rejected")
+	t.expect(!isSafeGitBranch("a..b"), "branch containing .. rejected")
+	t.expect(isSafeGitBranch("release/v0.2.0"), "normal branch accepted")
+
+	// 2. Multi-match on same line (placeholder first, real key second) + new rules + unquoted .env.
+	dir = makeTempTestDir("audit")
+	os.Run(["git", "-C", dir, "init", "-q"])
+	os.Run(["mkdir", "-p", filepath.Join2(dir, "secrets")])
+
+	fakeAws = "AKIA" + "9K7M2P4Q8R1S3T5V"
+	fakeAzure = "AccountKey=" + "K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9mN2pQ4rS6tU="
+	fakeBearer = "Authorization: Bearer " + "K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9"
+	fakeSshpass = "sshpass -p " + "S3cur3P4ss! ssh root@host"
+
+	multi = "k = \"AKIAIOSFODNN7EXAMPLE\" || \"" + fakeAws + "\"\n"
+	multi = multi + "conn = \"" + fakeAzure + "\"\n"
+	multi = multi + "hdr = \"" + fakeBearer + "\"\n"
+	multi = multi + fakeSshpass + "\n"
+	os.Writefile(filepath.Join2(dir, "multi.sh"), multi)
+	os.Writefile(filepath.Join2(dir, "secrets/.env"), "API_KEY=K9mP2qR7tV4wX8yZ1nB5cD\n")
+
+	opts = new ScanOptions
+	opts.root = dir
+	res, e = ScanDirectory(opts)
+	t.expect(e == nil, "audit dir scan succeeded")
+	t.expect(hasRule(res.findings, "SEC-AWS-ACCESS-KEY"), "live AWS key after placeholder on same line detected")
+	t.expect(hasRule(res.findings, "SEC-AZURE-STORAGE-KEY"), "Azure Storage AccountKey detected")
+	t.expect(hasRule(res.findings, "SEC-BEARER-HEADER"), "HTTP Bearer header detected")
+	t.expect(hasRule(res.findings, "PRACTICE-CLI-PASSWORD"), "sshpass CLI password detected")
+	t.expect(hasRule(res.findings, "SEC-GENERIC-ASSIGN"), "unquoted .env secret detected")
+	t.expect(hasRule(res.findings, "GIT-UNIGNORED-SENSITIVE"), "untracked secrets/.env inside untracked subdir detected")
+	t.expect(!hasRule(res.findings, "FILE-ENV"), "duplicate FILE-ENV deduplicated when GIT-UNIGNORED-SENSITIVE covers same path")
+
+	// 3. Single-file scan + FixReplaceLine resolves parent directory cleanly.
+	singleFile = filepath.Join2(dir, "single.sh")
+	os.Writefile(singleFile, "DIR=/Users/bob/app\n")
+	singleOpts = new ScanOptions
+	singleOpts.root = singleFile
+	singleOpts.noGit = true
+	singleRes, se = ScanDirectory(singleOpts)
+	t.expect(se == nil, "single-file scan succeeded")
+	t.equal(len(singleRes.findings), 1, "single-file scan found LEAK-HOME-PATH")
+	fe = applySingleFix(singleRes.root, singleRes.findings[0])
+	t.expect(fe == nil, "single-file FixReplaceLine succeeded without ENOTDIR")
+	singleRes.findings[0].fixed = true
+	t.expect(!ShouldFailExit(singleRes.findings, SevLow), "ShouldFailExit returns false when all findings are fixed")
+	updated, _ = os.Readfile(singleFile)
+	t.equalStr(updated, "DIR=~/app\n", "single-file content updated cleanly")
+
+	removeTempTestDir(dir)
+}

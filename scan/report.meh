@@ -244,7 +244,7 @@ fn ShouldFailExit(findings:[]Finding, failOn:string) bool
 	}
 	for f = findings
 	{
-		if severityRank(f.severity) >= threshold
+		if !f.fixed and severityRank(f.severity) >= threshold
 		{
 			ret true
 		}

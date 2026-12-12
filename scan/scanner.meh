@@ -25,6 +25,8 @@ fn ScanDirectory(opts:ScanOptions) ScanResult, error
 
 	if !rootInfo.IsDir()
 	{
+		// Use parent directory as result.root so fixers resolve filepath.Join2(root, f.path) cleanly.
+		result.root = filepath.Dir(opts.root)
 		base = filepath.Base(opts.root)
 		scanSingleFile(opts.root, base, opts, contentRules, result)
 		filterAndSortFindings(result, opts)
@@ -232,76 +234,83 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 				result.suppressedCount += 1
 				continue
 			}
-			bounds, re = regex.FindIndex(rule.pattern, subject)
-			if re != nil or len(bounds) < 2
+			allBounds, re = regex.FindAllIndex(rule.pattern, subject)
+			if re != nil or len(allBounds) == 0
 			{
 				continue
 			}
 			lineBytes = strbytes(line)
-			rawMatch = sliceBytes(lineBytes, bounds[0], bounds[1])
-			if rawMatch == ""
+			for bounds = allBounds
 			{
-				continue
-			}
-
-			// Filter placeholders and documentation examples.
-			if isPlaceholderValue(rawMatch)
-			{
-				result.suppressedCount += 1
-				continue
-			}
-			if rule.id == "LEAK-PRIVATE-IP" and isDocOrExampleIP(rawMatch)
-			{
-				result.suppressedCount += 1
-				continue
-			}
-			if rule.id == "LEAK-EMAIL" and isExampleEmail(rawMatch)
-			{
-				result.suppressedCount += 1
-				continue
-			}
-			if rule.id == "SEC-URI-CREDENTIALS" and isPlaceholderURI(rawMatch)
-			{
-				result.suppressedCount += 1
-				continue
-			}
-			if isWycheproof and !opts.includeTests and (rule.category == CatPrivateKey or rule.category == CatHighEntropy)
-			{
-				result.suppressedCount += 1
-				continue
-			}
-
-			f = new Finding
-			f.ruleId = rule.id
-			f.title = rule.title
-			f.category = rule.category
-			f.severity = rule.severity
-			f.confidence = rule.confidence
-			f.path = rel
-			f.line = lineNum
-			f.redactedMatch = redactSecret(rawMatch)
-			f.snippet = redactLine(line, rawMatch)
-			f.detail = rule.detail
-			f.howToFix = rule.howToFix
-
-			if rule.id == "LEAK-HOME-PATH"
-			{
-				f.redactedMatch = rawMatch
-				f.snippet = strings.Trim(line)
-				if len(f.snippet) > 120
+				if len(bounds) < 2
 				{
-					f.snippet = str(strbytes(f.snippet), 0, 117) + "..."
+					continue
 				}
-				f.fixKind = FixReplaceLine
-				f.fixSummary = "Replace hardcoded home directory '" + rawMatch + "' with '~/'"
-				f.fixTarget = rawMatch
-				f.fixReplacement = "~/"
-			}
+				rawMatch = sliceBytes(lineBytes, bounds[0], bounds[1])
+				if rawMatch == ""
+				{
+					continue
+				}
 
-			result.addFinding(f)
-			if rule.category == CatSecret or rule.category == CatPrivateKey
-			{
-				lineMatchedSecret = true
+				// Filter placeholders and documentation examples.
+				if isPlaceholderValue(rawMatch)
+				{
+					result.suppressedCount += 1
+					continue
+				}
+				if rule.id == "LEAK-PRIVATE-IP" and isDocOrExampleIP(rawMatch)
+				{
+					result.suppressedCount += 1
+					continue
+				}
+				if rule.id == "LEAK-EMAIL" and isExampleEmail(rawMatch)
+				{
+					result.suppressedCount += 1
+					continue
+				}
+				if rule.id == "SEC-URI-CREDENTIALS" and isPlaceholderURI(rawMatch)
+				{
+					result.suppressedCount += 1
+					continue
+				}
+				if isWycheproof and !opts.includeTests and (rule.category == CatPrivateKey or rule.category == CatHighEntropy)
+				{
+					result.suppressedCount += 1
+					continue
+				}
+
+				f = new Finding
+				f.ruleId = rule.id
+				f.title = rule.title
+				f.category = rule.category
+				f.severity = rule.severity
+				f.confidence = rule.confidence
+				f.path = rel
+				f.line = lineNum
+				f.redactedMatch = redactSecret(rawMatch)
+				f.snippet = redactLine(line, rawMatch)
+				f.detail = rule.detail
+				f.howToFix = rule.howToFix
+
+				if rule.id == "LEAK-HOME-PATH"
+				{
+					f.redactedMatch = rawMatch
+					f.snippet = strings.Trim(line)
+					if len(f.snippet) > 120
+					{
+						f.snippet = str(strbytes(f.snippet), 0, 117) + "..."
+					}
+					f.fixKind = FixReplaceLine
+					f.fixSummary = "Replace hardcoded home directory '" + rawMatch + "' with '~/'"
+					f.fixTarget = rawMatch
+					f.fixReplacement = "~/"
+				}
+
+				result.addFinding(f)
+				if rule.category == CatSecret or rule.category == CatPrivateKey
+				{
+					lineMatchedSecret = true
+				}
 			}
 		}
 

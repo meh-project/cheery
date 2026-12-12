@@ -3,7 +3,7 @@
 @inc os
 @inc strings
 
-// isGitURL reports whether target looks like a remote Git repository URL or
+// IsGitURL reports whether target looks like a remote Git repository URL or
 // GitHub link rather than a local filesystem path.
 fn IsGitURL(target:string) bool
 {
@@ -27,14 +27,56 @@ fn IsGitURL(target:string) bool
 	ret false
 }
 
+// SanitiseURLForDisplay redacts any embedded userinfo (user:pass@) from a URL
+// before printing it to terminal or JSON output.
+fn SanitiseURLForDisplay(target:string) string
+{
+	t = strings.Trim(target)
+	if !strings.Contains(t, "://")
+	{
+		ret t
+	}
+	parts = strings.Split(t, "://")
+	if len(parts) < 2
+	{
+		ret t
+	}
+	scheme = parts[0]
+	rest = parts[1]
+	// Only inspect the authority segment before the first '/'.
+	slashParts = strings.Split(rest, "/")
+	authority = slashParts[0]
+	if !strings.Contains(authority, "@")
+	{
+		ret t
+	}
+	atParts = strings.Split(authority, "@")
+	host = atParts[len(atParts) - 1]
+	rebuilt = scheme + "://****@" + host
+	for i = int64(1); i < len(slashParts); i += 1
+	{
+		rebuilt = rebuilt + "/" + slashParts[i]
+	}
+	ret rebuilt
+}
+
 // parseGitTarget normalises a GitHub link or plain Git URL into (cloneURL, branch).
-// Supports links like https://github.com/owner/repo/tree/main.
+// Strips browser query strings and fragments and supports /tree/<branch> links.
 fn parseGitTarget(target:string) string, string
 {
 	t = strings.Trim(target)
 	if strings.HasPrefix(t, "github.com/") or strings.HasPrefix(t, "gitlab.com/") or strings.HasPrefix(t, "bitbucket.org/")
 	{
 		t = "https://" + t
+	}
+	// Strip URL fragment and query string from pasted browser links.
+	if strings.Contains(t, "#")
+	{
+		t = strings.Split(t, "#")[0]
+	}
+	if strings.Contains(t, "?")
+	{
+		t = strings.Split(t, "?")[0]
 	}
 	branch = ""
 	if strings.Contains(t, "/tree/")
@@ -43,27 +85,77 @@ fn parseGitTarget(target:string) string, string
 		if len(parts) >= 2
 		{
 			t = parts[0]
-			branchPart = strings.TrimSuffix(parts[1], "/")
-			// Take first segment as branch name if no slashes, or full ref.
-			branch = branchPart
+			branch = strings.TrimSuffix(parts[1], "/")
 		}
 	}
 	t = strings.TrimSuffix(t, "/")
 	ret t, branch
 }
 
-// cloneRemoteRepo performs a shallow, non-interactive clone of a public Git repo
-// into a temporary directory under /tmp and returns the local path.
+// isSafeGitBranch validates that a branch ref cannot be parsed as a Git option.
+fn isSafeGitBranch(branch:string) bool
+{
+	if branch == ""
+	{
+		ret true
+	}
+	if strings.HasPrefix(branch, "-") or strings.Contains(branch, "..")
+	{
+		ret false
+	}
+	if strings.Contains(branch, " ") or strings.Contains(branch, "\t") or strings.Contains(branch, "\n") or strings.Contains(branch, "\r")
+	{
+		ret false
+	}
+	ret true
+}
+
+// safeGitDir prefixes paths beginning with '-' with './' so git -C never
+// interprets a directory name as a command option.
+fn safeGitDir(root:string) string
+{
+	if strings.HasPrefix(root, "-")
+	{
+		ret "./" + root
+	}
+	ret root
+}
+
+// CloneRemoteRepo performs a hardened, shallow, non-interactive clone of a
+// public Git repo into an atomic 0700 temporary directory under /tmp.
 fn CloneRemoteRepo(target:string) string, error
 {
 	cloneURL, branch = parseGitTarget(target)
-	stamp = clock().str()
-	tmpDir = filepath.Join2("/tmp", "cheery-scan-" + stamp)
+	if strings.HasPrefix(cloneURL, "-")
+	{
+		ret "", error("refusing to clone URL starting with '-'")
+	}
+	if !isSafeGitBranch(branch)
+	{
+		ret "", error("invalid branch name in repository URL")
+	}
+
+	mkRes, mke = os.Run(["mktemp", "-d", "/tmp/cheery-scan-XXXXXX"])
+	if mke != nil or len(mkRes) < 3 or mkRes[2] != "0"
+	{
+		ret "", error("failed to create temporary directory for git clone")
+	}
+	tmpDir = strings.Trim(mkRes[0])
+	if !strings.HasPrefix(tmpDir, "/tmp/cheery-scan-")
+	{
+		ret "", error("unexpected temporary directory path")
+	}
 
 	cmd = new([]string)
 	append(cmd, "git")
 	append(cmd, "-c")
 	append(cmd, "credential.helper=")
+	append(cmd, "-c")
+	append(cmd, "core.hooksPath=/dev/null")
+	append(cmd, "-c")
+	append(cmd, "core.fsmonitor=false")
+	append(cmd, "-c")
+	append(cmd, "protocol.file.allow=never")
 	append(cmd, "clone")
 	append(cmd, "--depth")
 	append(cmd, "1")
@@ -73,27 +165,30 @@ fn CloneRemoteRepo(target:string) string, error
 		append(cmd, "--branch")
 		append(cmd, branch)
 	}
+	append(cmd, "--")
 	append(cmd, cloneURL)
 	append(cmd, tmpDir)
 
 	res, e = os.Run(cmd)
 	if e != nil
 	{
+		CleanupTempRepo(tmpDir)
 		ret "", error("failed to run git clone: " + e.str())
 	}
 	if len(res) >= 3 and res[2] != "0"
 	{
+		CleanupTempRepo(tmpDir)
 		errText = strings.Trim(res[1])
 		if errText == ""
 		{
 			errText = "git clone exited with status " + res[2]
 		}
-		ret "", error("git clone failed: " + errText)
+		ret "", error("git clone failed: " + SanitiseURLForDisplay(errText))
 	}
 	ret tmpDir, nil
 }
 
-// cleanupTempRepo removes a temporary cloned repository directory.
+// CleanupTempRepo removes a temporary cloned repository directory.
 fn CleanupTempRepo(tmpDir:string)
 {
 	if tmpDir == "" or !strings.HasPrefix(tmpDir, "/tmp/cheery-scan-")
@@ -106,12 +201,24 @@ fn CleanupTempRepo(tmpDir:string)
 // isGitRepo reports whether root is inside a Git working tree.
 fn isGitRepo(root:string) bool
 {
-	res, e = os.Run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"])
+	res, e = os.Run(["git", "-C", safeGitDir(root), "rev-parse", "--is-inside-work-tree"])
 	if e != nil or len(res) < 3
 	{
 		ret false
 	}
 	ret res[2] == "0" and strings.Trim(res[0]) == "true"
+}
+
+// unquoteGitPath removes surrounding double quotes Git adds for paths with spaces.
+fn unquoteGitPath(p:string) string
+{
+	s = strings.Trim(p)
+	if len(s) >= 2 and strings.HasPrefix(s, "\"") and strings.HasSuffix(s, "\"")
+	{
+		data = strbytes(s)
+		ret str(data, 1, len(data) - 2)
+	}
+	ret s
 }
 
 // scanGitHygiene checks for sensitive files that are tracked, staged, or
@@ -122,14 +229,16 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 	{
 		ret
 	}
+	gitRoot = safeGitDir(root)
+	coveredPaths = new(map[string]bool)
 
 	// 1. Check all tracked files (git ls-files).
-	trackedRes, te = os.Run(["git", "-C", root, "ls-files"])
+	trackedRes, te = os.Run(["git", "-C", gitRoot, "ls-files"])
 	if te == nil and len(trackedRes) >= 3 and trackedRes[2] == "0"
 	{
 		for rawPath = strings.Split(trackedRes[0], "\n")
 		{
-			rel = normalizePath(strings.Trim(rawPath))
+			rel = normalizePath(unquoteGitPath(rawPath))
 			if rel == ""
 			{
 				continue
@@ -169,11 +278,12 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 			f.fixTarget = info.gitignorePattern
 			f.fixReplacement = rel
 			result.addFinding(f)
+			coveredPaths[rel] = true
 		}
 	}
 
-	// 2. Check untracked, unignored sensitive files (git status --porcelain).
-	statusRes, se = os.Run(["git", "-C", root, "status", "--porcelain"])
+	// 2. Check untracked, unignored sensitive files, expanding untracked dirs (-uall).
+	statusRes, se = os.Run(["git", "-C", gitRoot, "status", "--porcelain", "-uall"])
 	if se == nil and len(statusRes) >= 3 and statusRes[2] == "0"
 	{
 		for rawLine = strings.Split(statusRes[0], "\n")
@@ -184,7 +294,7 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 			}
 			data = strbytes(rawLine)
 			code = str(data, 0, 2)
-			rel = normalizePath(strings.Trim(str(data, 3, len(data) - 3)))
+			rel = normalizePath(unquoteGitPath(str(data, 3, len(data) - 3)))
 			if rel == ""
 			{
 				continue
@@ -219,10 +329,38 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 			f.snippet = "untracked & unignored: " + rel
 			f.detail = info.detail + " It is not ignored by .gitignore and could easily be staged by `git add .`."
 			f.howToFix = "Add '" + info.gitignorePattern + "' to .gitignore before staging or committing."
-			f.fixKind = FixGitignore
-			f.fixSummary = "Append '" + info.gitignorePattern + "' to .gitignore"
-			f.fixTarget = info.gitignorePattern
+			if info.isEnvFile and !os.Exists(filepath.Join2(root, rel + ".example"))
+			{
+				f.fixKind = FixEnvExample
+				f.fixSummary = "Create sanitised '" + rel + ".example' (keys only) and add '" + info.gitignorePattern + "' to .gitignore"
+				f.fixTarget = info.gitignorePattern
+				f.fixReplacement = rel
+			}
+			else
+			{
+				f.fixKind = FixGitignore
+				f.fixSummary = "Append '" + info.gitignorePattern + "' to .gitignore"
+				f.fixTarget = info.gitignorePattern
+			}
 			result.addFinding(f)
+			coveredPaths[rel] = true
 		}
+	}
+
+	// Deduplicate: drop generic CatSensitiveFile findings when a more specific
+	// Git hygiene finding already covers the exact same file path.
+	if len(coveredPaths) > 0
+	{
+		deduped = new([]Finding)
+		for f = result.findings
+		{
+			_, covered = coveredPaths[f.path]
+			if f.category == CatSensitiveFile and covered
+			{
+				continue
+			}
+			append(deduped, f)
+		}
+		result.findings = deduped
 	}
 }

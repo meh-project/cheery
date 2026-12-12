@@ -101,6 +101,7 @@ fn RunFixes(result:ScanResult, opts:ScanOptions) int64, int64
 		else
 		{
 			println(colorize("  Applied.", ansiGreen(), color))
+			f.fixed = true
 			applied += 1
 		}
 	}
@@ -140,7 +141,7 @@ fn applySingleFix(root:string, f:Finding) error
 		{
 			ret ge
 		}
-		res, e = os.Run(["git", "-C", root, "rm", "--cached", "--", f.fixReplacement])
+		res, e = os.Run(["git", "-C", safeGitDir(root), "rm", "--cached", "--", f.fixReplacement])
 		if e != nil
 		{
 			ret error("git rm --cached failed: " + e.str())

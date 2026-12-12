@@ -2,7 +2,7 @@
 @inc strings
 @inc scan
 
-const cheeryVersion:string = "0.1.0"
+const cheeryVersion:string = "0.2.0"
 
 fn main()
 {
@@ -40,6 +40,10 @@ fn main()
 		opts.failOn = strings.ToLower(strings.Trim(opt.getStr("fail-on")))
 		opts.noColor = opt.getBool("no-color")
 
+		if opts.jsonOut and (opts.fix or opts.dryRun)
+		{
+			ret error("--fix and --dry-run cannot be combined with --json")
+		}
 		if !scan.IsValidSeverity(opts.minSeverity, false)
 		{
 			ret error("invalid --min-severity: " + opts.minSeverity + " (expected info, low, medium, high, or critical)")
@@ -66,9 +70,10 @@ fn main()
 
 		if isRemote
 		{
+			displayTarget = scan.SanitiseURLForDisplay(target)
 			if !opts.jsonOut
 			{
-				println("Cloning {}...", target)
+				println("Cloning {}...", displayTarget)
 			}
 			clonedDir, ce = scan.CloneRemoteRepo(target)
 			if ce != nil
