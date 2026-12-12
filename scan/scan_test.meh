@@ -303,5 +303,30 @@ fn testAuditRegressions(t:test.Tester)
 	}
 	removeTempTestDir(cfgDir)
 
+	// 5. Scheme allowlisting, non-ASCII Git filenames, and UTF-8 offset alignment.
+	t.expect(isAllowedCloneURL("https://github.com/org/repo"), "https clone URL allowed")
+	t.expect(isAllowedCloneURL("git@github.com:org/repo.git"), "git@ SCP URL allowed")
+	t.expect(!isAllowedCloneURL("ext::sh -c evil"), "ext:: transport helper rejected")
+	t.expect(!isAllowedCloneURL("file:///etc/passwd"), "file:// URL rejected")
+	t.expect(!isAllowedCloneURL("https://example.com/a::b"), "URL containing :: rejected")
+
+	utf8Line = "# İstanbul İ: Authorization: Bearer K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9"
+	t.equal(len(toLowerASCII(utf8Line)), len(utf8Line), "toLowerASCII preserves exact byte length for multi-byte UTF-8")
+
+	uniDir = makeTempTestDir("unicode-git")
+	os.Run(["git", "-C", uniDir, "init", "-q"])
+	os.Run(["mkdir", "-p", filepath.Join2(uniDir, "åäö")])
+	os.Writefile(filepath.Join2(uniDir, "åäö/.env"), "API_KEY=K9mP2qR7tV4wX8yZ1nB5cD\n")
+	os.Writefile(filepath.Join2(uniDir, "utf8.txt"), utf8Line + "\n")
+
+	uniOpts = new ScanOptions
+	uniOpts.root = uniDir
+	uniRes, ue = ScanDirectory(uniOpts)
+	t.expect(ue == nil, "unicode git scan succeeded")
+	t.expect(hasRule(uniRes.findings, "GIT-UNIGNORED-SENSITIVE"), "non-ASCII untracked åäö/.env detected via core.quotepath=false")
+	t.expect(!hasRule(uniRes.findings, "FILE-ENV"), "non-ASCII åäö/.env deduplicated cleanly")
+	t.expect(hasRule(uniRes.findings, "SEC-BEARER-HEADER"), "Bearer token after multi-byte UTF-8 İ matched with exact byte offsets")
+	removeTempTestDir(uniDir)
+
 	removeTempTestDir(dir)
 }

@@ -206,7 +206,7 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 			continue
 		}
 
-		lowerLine = strings.ToLower(line)
+		lowerLine = toLowerASCII(line)
 		lineMatchedSecret = false
 
 		// 1. Run catalogue regex rules.

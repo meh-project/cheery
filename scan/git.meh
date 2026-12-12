@@ -121,14 +121,42 @@ fn safeGitDir(root:string) string
 	ret root
 }
 
+// isAllowedCloneURL enforces a strict scheme allowlist for git clone targets,
+// blocking exotic Git transport helpers (e.g. ext::, file://, fd::).
+fn isAllowedCloneURL(u:string) bool
+{
+	t = strings.Trim(u)
+	if t == "" or strings.HasPrefix(t, "-")
+	{
+		ret false
+	}
+	if strings.Contains(t, " ") or strings.Contains(t, "\t") or strings.Contains(t, "\n") or strings.Contains(t, "\r")
+	{
+		ret false
+	}
+	if strings.Contains(t, "::")
+	{
+		ret false
+	}
+	if strings.HasPrefix(t, "https://") or strings.HasPrefix(t, "http://") or strings.HasPrefix(t, "git://") or strings.HasPrefix(t, "ssh://")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "git@") and strings.Contains(t, ":")
+	{
+		ret true
+	}
+	ret false
+}
+
 // CloneRemoteRepo performs a hardened, shallow, non-interactive clone of a
 // public Git repo into an atomic 0700 temporary directory under /tmp.
 fn CloneRemoteRepo(target:string) string, error
 {
 	cloneURL, branch = parseGitTarget(target)
-	if strings.HasPrefix(cloneURL, "-")
+	if !isAllowedCloneURL(cloneURL)
 	{
-		ret "", error("refusing to clone URL starting with '-'")
+		ret "", error("disallowed repository URL scheme: " + SanitiseURLForDisplay(cloneURL))
 	}
 	if !isSafeGitBranch(branch)
 	{
@@ -232,8 +260,8 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 	gitRoot = safeGitDir(root)
 	coveredPaths = new(map[string]bool)
 
-	// 1. Check all tracked files (git ls-files).
-	trackedRes, te = os.Run(["git", "-C", gitRoot, "ls-files"])
+	// 1. Check all tracked files (git ls-files) with raw UTF-8 paths.
+	trackedRes, te = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "ls-files"])
 	if te == nil and len(trackedRes) >= 3 and trackedRes[2] == "0"
 	{
 		for rawPath = strings.Split(trackedRes[0], "\n")
@@ -282,8 +310,9 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 		}
 	}
 
-	// 2. Check untracked, unignored sensitive files, expanding untracked dirs (-uall).
-	statusRes, se = os.Run(["git", "-C", gitRoot, "status", "--porcelain", "-uall"])
+	// 2. Check untracked, unignored sensitive files, expanding untracked dirs (-uall)
+	// with raw UTF-8 paths (core.quotepath=false).
+	statusRes, se = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
 	if se == nil and len(statusRes) >= 3 and statusRes[2] == "0"
 	{
 		for rawLine = strings.Split(statusRes[0], "\n")
