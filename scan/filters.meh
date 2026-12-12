@@ -39,7 +39,7 @@ class IgnoreRules
 			}
 			if dirOnly and !isDir
 			{
-				if norm == p or strings.HasPrefix(norm, p + "/")
+				if norm == p or strings.HasPrefix(norm, p + "/") or strings.Contains(norm, "/" + p + "/")
 				{
 					ret true
 				}
@@ -130,9 +130,11 @@ fn isDefaultSkipDir(name:string) bool
 	ret false
 }
 
-// isTestVectorPath reports whether relPath looks like a cryptographic test vector
-// suite (e.g. Wycheproof, NIST KATs) or test/fixture/example directory.
-fn isTestVectorPath(relPath:string) bool
+// isCryptoTestVectorPath reports whether relPath is a dedicated cryptographic
+// test vector suite (e.g. Wycheproof, NIST KATs). Narrower than general unit
+// tests so live secrets pasted into *_test.* or production files like
+// embedding_vectors.py are not silently skipped.
+fn isCryptoTestVectorPath(relPath:string) bool
 {
 	lower = strings.ToLower(normalizePath(relPath))
 	if strings.Contains(lower, "wycheproof")
@@ -147,6 +149,18 @@ fn isTestVectorPath(relPath:string) bool
 	{
 		ret true
 	}
+	ret false
+}
+
+// isTestVectorPath reports whether relPath is a general test or fixture file
+// (used only for low-signal heuristics like private IPs, emails, or home paths).
+fn isTestVectorPath(relPath:string) bool
+{
+	if isCryptoTestVectorPath(relPath)
+	{
+		ret true
+	}
+	lower = strings.ToLower(normalizePath(relPath))
 	if strings.Contains(lower, "/testdata/") or strings.HasPrefix(lower, "testdata/")
 	{
 		ret true
@@ -164,27 +178,17 @@ fn isTestVectorPath(relPath:string) bool
 	{
 		ret true
 	}
-	if strings.Contains(base, "wycheproof") or strings.Contains(base, "vectors")
-	{
-		ret true
-	}
 	ret false
 }
 
-// isWycheproofContent detects Wycheproof or standard cryptographic KAT JSON/source
-// files by their structural markers to avoid false positives on test keys and hex vectors.
+// isWycheproofContent detects Wycheproof cryptographic KAT JSON files strictly
+// by their structural JSON keys, avoiding false suppression on docs or configs
+// that merely mention Wycheproof.
 fn isWycheproofContent(content:string) bool
 {
 	if strings.Contains(content, "\"testGroups\"") and (strings.Contains(content, "\"tcId\"") or strings.Contains(content, "\"generatorVersion\""))
 	{
 		ret true
-	}
-	if strings.Contains(content, "Wycheproof") or strings.Contains(content, "wycheproof")
-	{
-		if strings.Contains(content, "testGroups") or strings.Contains(content, "schema") or strings.Contains(content, "vector")
-		{
-			ret true
-		}
 	}
 	ret false
 }
@@ -210,35 +214,41 @@ fn hasIgnoreDirective(text:string, ruleId:string) bool
 	{
 		ret false
 	}
-	lower = strings.ToLower(text)
+	lower = toLowerASCII(text)
 	marker = "cheery:ignore"
 	if !strings.Contains(lower, marker)
 	{
 		ret false
 	}
-	// Check if specific rule IDs are listed after cheery:ignore.
 	parts = strings.Split(lower, marker)
 	if len(parts) < 2
 	{
-		ret true
+		ret false
 	}
-	after = strings.Trim(parts[1])
-	if after == "" or strings.HasPrefix(after, "-") or strings.HasPrefix(after, "#") or strings.HasPrefix(after, "//") or strings.HasPrefix(after, "*/")
+	// Require cheery:ignore to appear inside a comment prefix.
+	before = parts[0]
+	if !strings.Contains(before, "//") and !strings.Contains(before, "#") and !strings.Contains(before, "/*") and !strings.Contains(before, "--") and !strings.Contains(before, "<!--")
 	{
+		ret false
+	}
+	// Normalise tabs to spaces before tokenising rule IDs.
+	after = strings.Trim(strings.Replace(parts[1], "\t", " "))
+	afterClean = strings.Trim(strings.TrimSuffix(strings.TrimSuffix(after, "-->"), "*/"))
+	if afterClean == ""
+	{
+		// Exact bare `cheery:ignore` at end of comment -> blanket ignore.
 		ret true
 	}
-	// If the next token looks like a rule ID (contains '-'), require a match.
 	tokens = strings.Split(after, " ")
-	first = cleanIgnoreToken(tokens[0])
-	if !strings.Contains(first, "-")
-	{
-		// Plain prose comment after cheery:ignore -> blanket ignore.
-		ret true
-	}
-	target = strings.ToLower(ruleId)
+	target = toLowerASCII(ruleId)
 	for tok = tokens
 	{
-		if cleanIgnoreToken(tok) == target
+		clean = cleanIgnoreToken(tok)
+		if clean == ""
+		{
+			continue
+		}
+		if clean == target
 		{
 			ret true
 		}
@@ -273,7 +283,9 @@ fn isPlaceholderValue(val:string) bool
 	lower = strings.ToLower(v)
 
 	// Template or environment variable interpolation rather than a literal secret.
-	if strings.Contains(v, "${") or strings.Contains(v, "$(") or strings.Contains(v, "{{")
+	// Only treat ${VAR}, $(cmd), {{var}}, or $VAR_NAME as placeholders so real
+	// passwords containing '$' (e.g. "P@ss$1234" or "$ecret!99") are not dropped.
+	if (strings.Contains(v, "${") and strings.Contains(v, "}")) or (strings.Contains(v, "$(") and strings.Contains(v, ")")) or (strings.Contains(v, "{{") and strings.Contains(v, "}}"))
 	{
 		ret true
 	}
@@ -281,7 +293,7 @@ fn isPlaceholderValue(val:string) bool
 	{
 		ret true
 	}
-	if strings.HasPrefix(v, "$")
+	if isEnvVarRef(v)
 	{
 		ret true
 	}
@@ -337,6 +349,179 @@ fn isPlaceholderValue(val:string) bool
 		ret true
 	}
 	ret false
+}
+
+// isEnvVarRef reports whether v is a pure shell environment variable reference
+// like $API_KEY or $DB_PASS (only [A-Z0-9_]+ after '$').
+fn isEnvVarRef(v:string) bool
+{
+	if !strings.HasPrefix(v, "$") or len(v) < 2
+	{
+		ret false
+	}
+	data = strbytes(v)
+	for i = int64(1); i < len(data); i += 1
+	{
+		b = data[i]
+		isUpper = b >= 65 and b <= 90
+		isLower = b >= 97 and b <= 122
+		isDigit = b >= 48 and b <= 57
+		if !isUpper and !isLower and !isDigit and b != 95
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// extractSecretToken isolates the actual credential/secret substring from a
+// multi-part rule match (such as a URI, Bearer header, or CLI command) so
+// isPlaceholderValue does not false-suppress on words like "fake" or "example"
+// appearing in a hostname or command argument.
+fn extractSecretToken(ruleId:string, rawMatch:string) string
+{
+	if ruleId == "SEC-URI-CREDENTIALS"
+	{
+		// Extract user:pass (specifically pass after ':') from scheme://user:pass@host.
+		if !strings.Contains(rawMatch, "://")
+		{
+			ret rawMatch
+		}
+		afterScheme = strings.Split(rawMatch, "://")[1]
+		authority = strings.Split(afterScheme, "/")[0]
+		if !strings.Contains(authority, "@")
+		{
+			ret rawMatch
+		}
+		atParts = strings.Split(authority, "@")
+		// Everything before the last '@' is userinfo.
+		userInfo = atParts[0]
+		for i = int64(1); i < len(atParts) - 1; i += 1
+		{
+			userInfo = userInfo + "@" + atParts[i]
+		}
+		if strings.Contains(userInfo, ":")
+		{
+			colonIdx = indexOfByte(userInfo, byte(58))
+			if colonIdx >= 0
+			{
+				data = strbytes(userInfo)
+				ret sliceBytes(data, colonIdx + 1, len(data))
+			}
+		}
+		ret userInfo
+	}
+	if ruleId == "SEC-BEARER-HEADER"
+	{
+		// Extract the token after "Bearer ".
+		trimmed = strings.Trim(rawMatch)
+		parts = strings.Split(strings.Replace(trimmed, "\t", " "), " ")
+		ret strings.Trim(parts[len(parts) - 1])
+	}
+	if ruleId == "PRACTICE-CLI-PASSWORD"
+	{
+		// Extract the password argument from sshpass -p<pass> or echo <pass> | sudo -S.
+		lower = toLowerASCII(rawMatch)
+		if strings.HasPrefix(lower, "sshpass")
+		{
+			idx = indexOfSubstr(lower, "-p")
+			if idx >= 0
+			{
+				data = strbytes(rawMatch)
+				rest = strings.Trim(sliceBytes(data, idx + 2, len(data)))
+				tok = strings.Split(strings.Replace(rest, "\t", " "), " ")[0]
+				ret stripQuotes(tok)
+			}
+		}
+		if strings.HasPrefix(lower, "echo")
+		{
+			pipeParts = strings.Split(rawMatch, "|")
+			if len(pipeParts) >= 1
+			{
+				afterEcho = strings.Trim(sliceBytes(strbytes(pipeParts[0]), 4, len(pipeParts[0])))
+				ret stripQuotes(afterEcho)
+			}
+		}
+		ret rawMatch
+	}
+	if ruleId == "SEC-AWS-SECRET-KEY" or ruleId == "SEC-AZURE-STORAGE-KEY"
+	{
+		if strings.Contains(rawMatch, "=")
+		{
+			eqIdx = indexOfByte(rawMatch, byte(61))
+			if eqIdx >= 0
+			{
+				data = strbytes(rawMatch)
+				ret stripQuotes(strings.Trim(sliceBytes(data, eqIdx + 1, len(data))))
+			}
+		}
+		if strings.Contains(rawMatch, ":")
+		{
+			cIdx = indexOfByte(rawMatch, byte(58))
+			if cIdx >= 0
+			{
+				data = strbytes(rawMatch)
+				ret stripQuotes(strings.Trim(sliceBytes(data, cIdx + 1, len(data))))
+			}
+		}
+	}
+	ret rawMatch
+}
+
+fn stripQuotes(s:string) string
+{
+	t = strings.Trim(s)
+	if len(t) >= 2
+	{
+		if (strings.HasPrefix(t, "\"") and strings.HasSuffix(t, "\"")) or (strings.HasPrefix(t, "'") and strings.HasSuffix(t, "'"))
+		{
+			data = strbytes(t)
+			ret str(data, 1, len(data) - 2)
+		}
+	}
+	ret t
+}
+
+fn indexOfByte(s:string, target:byte) int64
+{
+	data = strbytes(s)
+	for i = int64(0); i < len(data); i += 1
+	{
+		if data[i] == target
+		{
+			ret i
+		}
+	}
+	ret -1
+}
+
+fn indexOfSubstr(s:string, sub:string) int64
+{
+	sd = strbytes(s)
+	subd = strbytes(sub)
+	sn = len(sd)
+	subn = len(subd)
+	if subn == 0 or subn > sn
+	{
+		ret -1
+	}
+	for i = int64(0); i <= sn - subn; i += 1
+	{
+		ok = true
+		for j = int64(0); j < subn; j += 1
+		{
+			if sd[i + j] != subd[j]
+			{
+				ok = false
+				break
+			}
+		}
+		if ok
+		{
+			ret i
+		}
+	}
+	ret -1
 }
 
 // isRepeatedChar reports whether s consists of 2 or fewer distinct bytes.

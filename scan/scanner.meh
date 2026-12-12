@@ -113,7 +113,7 @@ fn ScanDirectory(opts:ScanOptions) ScanResult, error
 // (such as .env, id_rsa, *.pem, credentials.json).
 fn checkSensitiveFile(fullPath:string, rel:string, opts:ScanOptions, result:ScanResult)
 {
-	if !opts.includeTests and isTestVectorPath(rel)
+	if !opts.includeTests and isCryptoTestVectorPath(rel)
 	{
 		ret
 	}
@@ -180,12 +180,13 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 
 	result.filesScanned += 1
 	content = str(data, 0, len(data))
-	isTestPath = isTestVectorPath(rel)
-	isWycheproof = isWycheproofContent(content)
+	isCryptoVector = isCryptoTestVectorPath(rel) or isWycheproofContent(content)
+	isGeneralTest = isTestVectorPath(rel)
 
-	// In non-include-tests mode, Wycheproof / crypto KAT files are rife with
-	// synthetic keys and high-entropy hex/base64 blobs. Skip noisy rules there.
-	suppressNoisy = (!opts.includeTests) and (isTestPath or isWycheproof)
+	// Suppress high-noise rules in explicit crypto test vectors (Wycheproof/KAT)
+	// and low-signal heuristics in general unit test files unless --include-tests.
+	suppressCrypto = (!opts.includeTests) and isCryptoVector
+	suppressTestHeuristics = (!opts.includeTests) and (isGeneralTest or isCryptoVector)
 
 	lines = strings.Split(content, "\n")
 	prevLine = ""
@@ -199,12 +200,13 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 			continue
 		}
 
-		// Skip very long minified lines (> 4096 bytes) unless strict.
-		if !opts.strict and len(line) > 4096
+		// Hard cap at 64 KiB per line even under --strict to bound polynomial regex work.
+		if len(line) > 65536
 		{
 			prevLine = line
 			continue
 		}
+		isLongLine = len(line) > 4096
 
 		lowerLine = toLowerASCII(line)
 		lineMatchedSecret = false
@@ -216,7 +218,17 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 			{
 				continue
 			}
-			if suppressNoisy and rule.suppressInTests
+			// On minified lines (4 KiB..64 KiB) in default mode, still run high-signal
+			// secret and private-key rules (e.g. minified GCP service-account JSON).
+			if isLongLine and !opts.strict and rule.category != CatSecret and rule.category != CatPrivateKey
+			{
+				continue
+			}
+			if suppressTestHeuristics and rule.suppressInTests
+			{
+				continue
+			}
+			if suppressCrypto and (rule.category == CatPrivateKey or rule.category == CatHighEntropy)
 			{
 				continue
 			}
@@ -252,8 +264,10 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 					continue
 				}
 
-				// Filter placeholders and documentation examples.
-				if isPlaceholderValue(rawMatch)
+				// Scope placeholder filtering to the extracted secret token rather than
+				// the surrounding hostname, path, or CLI command.
+				secretPart = extractSecretToken(rule.id, rawMatch)
+				if isPlaceholderValue(secretPart)
 				{
 					result.suppressedCount += 1
 					continue
@@ -279,11 +293,6 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 					continue
 				}
 				if rule.id == "SEC-URI-CREDENTIALS" and isPlaceholderURI(rawMatch)
-				{
-					result.suppressedCount += 1
-					continue
-				}
-				if isWycheproof and !opts.includeTests and (rule.category == CatPrivateKey or rule.category == CatHighEntropy)
 				{
 					result.suppressedCount += 1
 					continue
@@ -315,7 +324,14 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 						f.fixKind = FixReplaceLine
 						f.fixSummary = "Replace hardcoded home directory '" + rawMatch + "' with '~/'"
 						f.fixTarget = rawMatch
-						f.fixReplacement = "~/"
+						if strings.HasSuffix(rawMatch, "/") or strings.HasSuffix(rawMatch, "\\")
+						{
+							f.fixReplacement = "~/"
+						}
+						else
+						{
+							f.fixReplacement = "~"
+						}
 					}
 				}
 
@@ -327,16 +343,24 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 			}
 		}
 
-		// 2. Generic secret assignment check (when no specific provider key matched).
-		if !lineMatchedSecret and !suppressNoisy and hasSecretKeyword(lowerLine)
+		// 2. Generic secret assignment check (active in normal test files too;
+		// suppressed only in explicit Wycheproof/KAT crypto vector suites).
+		if !lineMatchedSecret and !suppressCrypto and !isLongLine and hasSecretKeyword(lowerLine)
 		{
 			if !isLineIgnored(line, prevLine, "SEC-GENERIC-ASSIGN")
 			{
-				_, val, varName, found = matchGenericSecretAssignment(line)
-				if found and !isPlaceholderValue(val) and !looksLikePathOrURL(val)
+				assigns = matchGenericSecretAssignments(line)
+				for a = assigns
 				{
+					val = a.value
+					varName = a.varName
+					if isPlaceholderValue(val) or looksLikePathOrURL(val)
+					{
+						result.suppressedCount += 1
+						continue
+					}
 					ent = shannonEntropy(val)
-					if ent >= 3.2 or opts.strict
+					if ent >= 3.0 or opts.strict
 					{
 						f = new Finding
 						f.ruleId = "SEC-GENERIC-ASSIGN"
@@ -362,7 +386,7 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 		}
 
 		// 3. Context-aware high-entropy literal check.
-		if !lineMatchedSecret and !suppressNoisy
+		if !lineMatchedSecret and !suppressTestHeuristics and !isLongLine
 		{
 			if !isLineIgnored(line, prevLine, "SEC-HIGH-ENTROPY") and hasSecretKeyword(lowerLine)
 			{
@@ -374,28 +398,48 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 	}
 }
 
-// scanHighEntropyOnLine looks for quoted high-entropy tokens on lines that
-// mention secret-related keywords.
+// scanHighEntropyOnLine looks for quoted or unquoted (.env) high-entropy tokens
+// on lines that mention secret-related keywords.
 fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOptions, result:ScanResult)
 {
-	matches, e = regex.FindAll("[\"'][A-Za-z0-9+/=_-]{24,128}[\"']", line)
-	if e != nil
-	{
-		ret
-	}
 	threshold = 4.5
 	if opts.strict
 	{
 		threshold = 4.1
 	}
-	for m = matches
+	candidates = new([]string)
+
+	matches, e = regex.FindAll("[\"'][A-Za-z0-9+/=_-]{24,128}[\"']", line)
+	if e == nil
 	{
-		if len(m) < 26
+		for m = matches
 		{
-			continue
+			if len(m) >= 26
+			{
+				mb = strbytes(m)
+				append(candidates, str(mb, 1, len(mb) - 2))
+			}
 		}
-		mb = strbytes(m)
-		val = str(mb, 1, len(mb) - 2)
+	}
+
+	// Also inspect unquoted KEY=value lines (e.g. .env files).
+	if len(candidates) == 0 and strings.Contains(line, "=")
+	{
+		eqIdx = indexOfByte(line, byte(61))
+		if eqIdx >= 0
+		{
+			data = strbytes(line)
+			rhs = strings.Trim(sliceBytes(data, eqIdx + 1, len(data)))
+			rhs = strings.Split(rhs, " ")[0]
+			if len(rhs) >= 24 and len(rhs) <= 128 and !strings.Contains(rhs, "\"") and !strings.Contains(rhs, "'")
+			{
+				append(candidates, rhs)
+			}
+		}
+	}
+
+	for val = candidates
+	{
 		if isPlaceholderValue(val) or looksLikePathOrURL(val) or looksLikeHashOrUUID(val)
 		{
 			continue
@@ -432,7 +476,7 @@ fn hasSecretKeyword(lowerLine:string) bool
 	{
 		ret true
 	}
-	if strings.Contains(lowerLine, "private_key") or strings.Contains(lowerLine, "auth_key") or strings.Contains(lowerLine, "hmac")
+	if strings.Contains(lowerLine, "private_key") or strings.Contains(lowerLine, "auth_key") or strings.Contains(lowerLine, "hmac") or strings.Contains(lowerLine, "signing_key") or strings.Contains(lowerLine, "encryption_key") or strings.Contains(lowerLine, "master_key")
 	{
 		ret true
 	}
@@ -494,8 +538,8 @@ fn isPlaceholderURI(uri:string) bool
 	ret false
 }
 
-// filterAndSortFindings filters by opts.minSeverity and sorts by severity desc,
-// then path asc, then line asc.
+// filterAndSortFindings filters by opts.minSeverity and sorts in O(n log n)
+// using mergesort: severity desc, path asc, line asc.
 fn filterAndSortFindings(result:ScanResult, opts:ScanOptions)
 {
 	minRank = severityRank(opts.minSeverity)
@@ -507,20 +551,56 @@ fn filterAndSortFindings(result:ScanResult, opts:ScanOptions)
 			append(kept, f)
 		}
 	}
-	// Insertion sort: severity desc, path asc, line asc.
-	n = len(kept)
-	for i = int64(1); i < n; i += 1
+	result.findings = mergeSortFindings(kept)
+}
+
+fn mergeSortFindings(items:[]Finding) []Finding
+{
+	n = len(items)
+	if n <= 1
 	{
-		key = kept[i]
-		j = i - 1
-		for j >= 0 and findingComesBefore(key, kept[j])
-		{
-			kept[j + 1] = kept[j]
-			j -= 1
-		}
-		kept[j + 1] = key
+		ret items
 	}
-	result.findings = kept
+	mid = n / 2
+	left = new([]Finding)
+	right = new([]Finding)
+	for i = int64(0); i < mid; i += 1
+	{
+		append(left, items[i])
+	}
+	for i = mid; i < n; i += 1
+	{
+		append(right, items[i])
+	}
+	left = mergeSortFindings(left)
+	right = mergeSortFindings(right)
+	out = new([]Finding)
+	li:int64 = 0
+	ri:int64 = 0
+	for li < len(left) and ri < len(right)
+	{
+		if findingComesBefore(left[li], right[ri])
+		{
+			append(out, left[li])
+			li += 1
+		}
+		else
+		{
+			append(out, right[ri])
+			ri += 1
+		}
+	}
+	for li < len(left)
+	{
+		append(out, left[li])
+		li += 1
+	}
+	for ri < len(right)
+	{
+		append(out, right[ri])
+		ri += 1
+	}
+	ret out
 }
 
 fn findingComesBefore(a:Finding, b:Finding) bool

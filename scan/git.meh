@@ -276,7 +276,7 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 				result.suppressedCount += 1
 				continue
 			}
-			if !opts.includeTests and isTestVectorPath(rel)
+			if !opts.includeTests and isCryptoTestVectorPath(rel)
 			{
 				continue
 			}
@@ -332,7 +332,7 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 			{
 				continue
 			}
-			if !opts.includeTests and isTestVectorPath(rel)
+			if !opts.includeTests and isCryptoTestVectorPath(rel)
 			{
 				continue
 			}

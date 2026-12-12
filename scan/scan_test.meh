@@ -75,7 +75,7 @@ fn testSecretAndLeakDetection(t:test.Tester)
 	fakeGh = "ghp_" + "9Z8y7X6w5V4u3T2s1R0q9P8o7N6m5L4k3J2h"
 	fakeAnthropic = "sk-ant-api03-" + "K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9mN2p"
 	fakePem = "-----BEGIN RSA " + "PRIVATE KEY-----"
-	fakeDb = "postgres://admin:S3cur3P4ssw0rd!@db.prod.internal:5432/app"
+	fakeDb = "postgres://admin:S3cur3P4ssw0rd!@db.prod.internal:5432/app" // cheery:ignore SEC-URI-CREDENTIALS
 	fakeHome = "/Users/jdoe/projects/secret-app/config.yaml"
 
 	src = "aws = \"" + fakeAws + "\"\n"
@@ -218,7 +218,7 @@ fn testAuditRegressions(t:test.Tester)
 {
 	// 1. URL credential redaction, query/fragment stripping, and branch validation.
 	t.equalStr(
-		SanitiseURLForDisplay("https://alice:s3cr3t@github.com/org/repo"),
+		SanitiseURLForDisplay("https://alice:s3cr3t@github.com/org/repo"), // cheery:ignore SEC-URI-CREDENTIALS
 		"https://****@github.com/org/repo",
 		"embedded credentials in URL redacted for display"
 	)
@@ -310,7 +310,7 @@ fn testAuditRegressions(t:test.Tester)
 	t.expect(!isAllowedCloneURL("file:///etc/passwd"), "file:// URL rejected")
 	t.expect(!isAllowedCloneURL("https://example.com/a::b"), "URL containing :: rejected")
 
-	utf8Line = "# İstanbul İ: Authorization: Bearer K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9"
+	utf8Line = "# İstanbul İ: Authorization: Bearer K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9" // cheery:ignore SEC-BEARER-HEADER
 	t.equal(len(toLowerASCII(utf8Line)), len(utf8Line), "toLowerASCII preserves exact byte length for multi-byte UTF-8")
 
 	uniDir = makeTempTestDir("unicode-git")
@@ -327,6 +327,107 @@ fn testAuditRegressions(t:test.Tester)
 	t.expect(!hasRule(uniRes.findings, "FILE-ENV"), "non-ASCII åäö/.env deduplicated cleanly")
 	t.expect(hasRule(uniRes.findings, "SEC-BEARER-HEADER"), "Bearer token after multi-byte UTF-8 İ matched with exact byte offsets")
 	removeTempTestDir(uniDir)
+
+	removeTempTestDir(dir)
+}
+
+fn testDeepAuditFixes(t:test.Tester)
+{
+	// 1. Placeholder scoping & $ password handling.
+	t.expect(!isPlaceholderValue("$ecretP@ss9!"), "real password starting with $ is not dropped")
+	t.expect(isPlaceholderValue("$API_KEY"), "pure $ENV_VAR ref is treated as placeholder")
+	t.equalStr(
+		extractSecretToken("SEC-URI-CREDENTIALS", "postgres://admin:R3alP4ss!@fake-staging.db/app"), // cheery:ignore SEC-URI-CREDENTIALS
+		"R3alP4ss!",
+		"extractSecretToken isolates URI password from hostname"
+	)
+
+	// 2. hasIgnoreDirective: comment required, prose does not blanket-ignore, tabs supported.
+	t.expect(!hasIgnoreDirective("msg = \"cheery:ignore\"", "SEC-AWS-ACCESS-KEY"), "non-comment cheery:ignore does not suppress")
+	t.expect(!hasIgnoreDirective("// see cheery:ignore docs for details", "SEC-AWS-ACCESS-KEY"), "prose after cheery:ignore does not blanket-ignore")
+	t.expect(hasIgnoreDirective("// cheery:ignore", "SEC-AWS-ACCESS-KEY"), "bare comment cheery:ignore blanket-ignores")
+	t.expect(hasIgnoreDirective("// cheery:ignore RULE-A\tSEC-AWS-ACCESS-KEY", "SEC-AWS-ACCESS-KEY"), "tab-separated rule IDs parsed")
+
+	// 3. dirOnly ignore rule matches nested paths with isDir=false.
+	ig = new IgnoreRules
+	ig.add("testdata/")
+	t.expect(ig.shouldIgnore("sub/testdata/.env", false), "dirOnly testdata/ matches nested sub/testdata/.env")
+
+	// 4. isWycheproofContent requires structural JSON keys, not prose words.
+	t.expect(!isWycheproofContent("// wycheproof schema reference\n"), "wycheproof + schema comment does not disable scanning")
+	t.expect(!isCryptoTestVectorPath("embedding_vectors.py"), "embedding_vectors.py is not a crypto test vector suite")
+
+	// 5. Sensitive filenames expansion.
+	_, okDocker = matchSensitiveFilename(".docker/config.json")
+	_, okP8 = matchSensitiveFilename("AuthKey_ABC.p8")
+	_, okTfvars = matchSensitiveFilename("prod.tfvars")
+	_, okPgpass = matchSensitiveFilename(".pgpass")
+	t.expect(okDocker and okP8 and okTfvars and okPgpass, "sensitive filenames include .docker/config.json, *.p8, *.tfvars, .pgpass")
+
+	// 6. End-to-end scan of all newly covered false negatives and bypasses.
+	dir = makeTempTestDir("deep-audit")
+
+	fakePgp = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+	fakeAwsSec = "secretAccessKey = \"" + "K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9mN2pQ4rS" + "\""
+	fakeSlackApp = "xapp-1-" + "A9K7M2P4Q8R-K9mP2qR7tV4wX8yZ1nB5"
+
+	body = "// wycheproof schema note\n"
+	body = body + "db1 = \"postgres://admin:R3alP4ss!@fake-staging.db/app\"\n" // cheery:ignore SEC-URI-CREDENTIALS
+	body = body + "db2 = \"redis://:S3cr3tP4ss@cache.prod:6379\"\n" // cheery:ignore SEC-URI-CREDENTIALS
+	body = body + fakePgp + "\n"
+	body = body + fakeAwsSec + "\n"
+	body = body + "slack = \"" + fakeSlackApp + "\"\n"
+	body = body + "sshpass -pMyP4ss! ssh root@prod\n" // cheery:ignore PRACTICE-CLI-PASSWORD
+	body = body + "echo S3cr3t! | sudo  -S id\n" // cheery:ignore PRACTICE-CLI-PASSWORD
+	body = body + "{\"api_key\":\"dummy\",\"db_password\":\"RealSecretValue99\"}\n"
+	body = body + "JWT_SECRET=K9mP2qR7tV4wX8yZ\n"
+	body = body + "DB_PASSWORD=P@ssw0rd!\n"
+	body = body + "HOME=\"/Users/jdoe\"\n"
+	body = body + "win = \"c:/Users/jdoe/app\"\n"
+	body = body + "verify = false\n"
+	body = body + "curl -k https://internal.service\n"
+	os.Writefile(filepath.Join2(dir, "embedding_vectors.py"), body)
+
+	// Minified single-line JSON > 4096 bytes with a PEM private key.
+	pad = new strings.Builder()
+	pad.Append("{\"pad\":\"")
+	for i = int64(0); i < 4500; i += 1
+	{
+		pad.Append("a")
+	}
+	pad.Append("\",\"private_key\":\"-----BEGIN ")
+	pad.Append("PRIVATE KEY-----\\nMIIE...\"}\n")
+	os.Writefile(filepath.Join2(dir, "minified_sa.json"), pad.String())
+
+	// .env inside testdata/ must still be flagged.
+	os.Run(["mkdir", "-p", filepath.Join2(dir, "testdata")])
+	os.Writefile(filepath.Join2(dir, "testdata/.env"), "TOKEN=K9mP2qR7tV4wX8yZ1nB5cD6f\n")
+
+	opts = new ScanOptions
+	opts.root = dir
+	opts.noGit = true
+	res, e = ScanDirectory(opts)
+	t.expect(e == nil, "deep audit scan succeeded")
+	t.expect(hasRule(res.findings, "SEC-URI-CREDENTIALS"), "URI with fake host & empty-user redis URI detected")
+	t.expect(hasRule(res.findings, "KEY-PEM-PRIVATE"), "PGP private key and >4KB minified JSON private key detected")
+	t.expect(hasRule(res.findings, "SEC-AWS-SECRET-KEY"), "camelCase secretAccessKey detected")
+	t.expect(hasRule(res.findings, "SEC-SLACK-TOKEN"), "xapp- Slack token detected")
+	t.expect(hasRule(res.findings, "PRACTICE-CLI-PASSWORD"), "sshpass -pNoSpace and sudo  -S detected") // cheery:ignore PRACTICE-CLI-PASSWORD
+	t.expect(hasRule(res.findings, "SEC-GENERIC-ASSIGN"), "multi-field JSON, JWT_SECRET, and 9-char DB_PASSWORD detected")
+	t.expect(hasRule(res.findings, "LEAK-HOME-PATH"), "no-trailing-slash /Users/jdoe and c:/Users/jdoe detected")
+	t.expect(hasRule(res.findings, "PRACTICE-TLS-SKIP"), "lowercase verify=false and curl -k detected")
+	t.expect(hasRule(res.findings, "FILE-ENV"), "testdata/.env still flagged as sensitive file")
+
+	// Verify >4KB minified_sa.json specifically produced a KEY-PEM-PRIVATE finding.
+	foundMinified = false
+	for f = res.findings
+	{
+		if f.path == "minified_sa.json" and f.ruleId == "KEY-PEM-PRIVATE"
+		{
+			foundMinified = true
+		}
+	}
+	t.expect(foundMinified, "minified >4KB single-line JSON credential detected")
 
 	removeTempTestDir(dir)
 }

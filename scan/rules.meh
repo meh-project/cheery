@@ -82,8 +82,8 @@ fn buildContentRules() []ContentRule
 		CatSecret,
 		SevCritical,
 		ConfHigh,
-		"aws_secret_access_key[ \t]*[:=][ \t]*[\"']?[A-Za-z0-9/+=]{40}[\"']?",
-		["aws_secret_access_key"],
+		"(aws_secret_access_key|secret_access_key|secretaccesskey)[ \t]*[:=][ \t]*[\"']?[A-Za-z0-9/+=]{40}[\"']?",
+		["aws_secret_access_key", "secret_access_key", "secretaccesskey"],
 		true,
 		false,
 		false,
@@ -217,8 +217,8 @@ fn buildContentRules() []ContentRule
 		CatSecret,
 		SevHigh,
 		ConfHigh,
-		"xox[baprs]-[0-9]{8,}-[0-9A-Za-z-]{10,}",
-		["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
+		"(xox[baprse]-[0-9A-Za-z-]{10,}|xapp-[0-9]+-[A-Za-z0-9-]+)",
+		["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "xoxe-", "xapp-"],
 		false,
 		false,
 		false,
@@ -337,12 +337,12 @@ fn buildContentRules() []ContentRule
 		CatSecret,
 		SevHigh,
 		ConfHigh,
-		"(postgres|postgresql|mysql|mongodb|mongodb\\+srv|redis|amqp|amqps|http|https|ftp)://[^ \t\r\n\"':/@]+:[^ \t\r\n\"':/@]{4,}@[^ \t\r\n\"'/]+",
+		"(postgres|postgresql|mysql|mongodb|mongodb\\+srv|redis|rediss|amqp|amqps|http|https|ftp|ftps|sftp|smtp|smtps|mssql|ldaps)://([^ \t\r\n\"':/@]*:[^ \t\r\n\"'/@]{4,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,})@[^ \t\r\n\"'/]+",
 		["://"],
 		true,
 		false,
-		true,
-		"Connection string or URL contains an embedded username and password.",
+		false,
+		"Connection string or URL contains an embedded username, password, or token.",
 		"Rotate the database or service password and pass the connection URL via an environment variable (e.g. DATABASE_URL) instead of embedding credentials."
 	))
 
@@ -371,7 +371,7 @@ fn buildContentRules() []ContentRule
 		["bearer"],
 		true,
 		false,
-		true,
+		false,
 		"Hardcoded HTTP Authorization Bearer token detected.",
 		"Revoke the token if live and pass the Authorization header from an environment variable or runtime secret store."
 	))
@@ -382,11 +382,11 @@ fn buildContentRules() []ContentRule
 		CatInsecurePractice,
 		SevHigh,
 		ConfHigh,
-		"(sshpass[ \t]+-p[ \t]+[\"']?[^ \t\r\n\"']{6,}|echo[ \t]+[\"']?[^ \t\r\n\"']{4,}[\"']?[ \t]*\\|[ \t]*sudo[ \t]+-S)",
-		["sshpass", "sudo -S"],
+		"(sshpass[ \t]+-p[ \t]*[\"']?[^ \t\r\n\"']{4,}|echo[ \t]+[\"']?[^ \t\r\n\"']{4,}[\"']?[ \t]*\\|[ \t]*sudo[ \t]+-S)",
+		["sshpass", "sudo"],
 		false,
 		false,
-		true,
+		false,
 		"Passing passwords directly on the command line leaks credentials in source, shell history, and process lists.",
 		"Use SSH key authentication or non-interactive sudoers/secret-file mechanisms instead of embedding passwords in commands."
 	))
@@ -394,16 +394,16 @@ fn buildContentRules() []ContentRule
 	// --- Private Keys ---
 	append(rules, new ContentRule(
 		"KEY-PEM-PRIVATE",
-		"Private Key Material (PEM)",
+		"Private Key Material (PEM/PGP)",
 		CatPrivateKey,
 		SevCritical,
 		ConfHigh,
-		"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----",
-		["PRIVATE KEY-----"],
+		"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY( BLOCK)?-----",
+		["PRIVATE KEY"],
 		false,
 		false,
-		true,
-		"PEM-encoded private key block found in repository.",
+		false,
+		"PEM or PGP private key block found in repository.",
 		"Remove the private key file or block from the repository, revoke/reissue the key pair and any certificates signed for it, and store private keys in a dedicated secret manager or KMS."
 	))
 
@@ -414,9 +414,9 @@ fn buildContentRules() []ContentRule
 		CatInfoLeak,
 		SevMedium,
 		ConfHigh,
-		"(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\\\Users\\\\[A-Za-z0-9._-]+\\\\)",
-		["/Users/", "/home/", "C:\\Users\\"],
-		false,
+		"(/users/[A-Za-z0-9._-]+/?|/home/[A-Za-z0-9._-]+/?|c:(\\\\|/)users(\\\\|/)[A-Za-z0-9._-]+(\\\\|/)?)",
+		["/users/", "/home/", "c:\\users\\", "c:/users/"],
+		true,
 		false,
 		true,
 		"Hardcoded absolute path leaks a local developer username and breaks portability.",
@@ -490,9 +490,9 @@ fn buildContentRules() []ContentRule
 		CatInsecurePractice,
 		SevMedium,
 		ConfHigh,
-		"(InsecureSkipVerify[ \t]*:[ \t]*true|verify[ \t]*=[ \t]*False|NODE_TLS_REJECT_UNAUTHORIZED[ \t]*=[ \t]*[\"']?0|rejectUnauthorized[ \t]*:[ \t]*false)",
-		["InsecureSkipVerify", "verify", "NODE_TLS_REJECT_UNAUTHORIZED", "rejectUnauthorized"],
-		false,
+		"(insecureskipverify[ \t]*:[ \t]*true|verify[ \t]*[:=][ \t]*false|node_tls_reject_unauthorized[ \t]*[:=][ \t]*[\"']?0|rejectunauthorized[ \t]*:[ \t]*false|curl[ \t]+([^ \t\r\n]+[ \t]+)*(-k|--insecure)([ \t]|$)|ssl\\._create_unverified_context)",
+		["insecureskipverify", "verify", "node_tls_reject_unauthorized", "rejectunauthorized", "curl", "_create_unverified_context"],
+		true,
 		false,
 		true,
 		"TLS certificate verification is disabled, exposing traffic and credentials to MITM attacks.",
@@ -582,21 +582,21 @@ fn matchSensitiveFilename(relPath:string) SensitiveFileInfo, bool
 		ret info, true
 	}
 
-	if strings.HasSuffix(lower, ".pem") or strings.HasSuffix(lower, ".key") or strings.HasSuffix(lower, ".p12") or strings.HasSuffix(lower, ".pfx") or strings.HasSuffix(lower, ".jks") or strings.HasSuffix(lower, ".keystore")
+	if strings.HasSuffix(lower, ".pem") or strings.HasSuffix(lower, ".key") or strings.HasSuffix(lower, ".p8") or strings.HasSuffix(lower, ".ppk") or strings.HasSuffix(lower, ".p12") or strings.HasSuffix(lower, ".pfx") or strings.HasSuffix(lower, ".jks") or strings.HasSuffix(lower, ".keystore") or strings.HasSuffix(lower, ".ovpn")
 	{
 		ext = filepath.Ext(lower)
 		info = new SensitiveFileInfo
 		info.ruleId = "FILE-KEY-MATERIAL"
 		info.title = "Key or Keystore File (" + ext + ")"
 		info.severity = SevHigh
-		info.detail = "Cryptographic key or keystore file '" + base + "' found in the repository."
+		info.detail = "Cryptographic key, VPN profile, or keystore file '" + base + "' found in the repository."
 		info.howToFix = "Verify whether this file contains private key material; if so, remove it from the repo, rotate the key, and add '*" + ext + "' to .gitignore."
 		info.gitignorePattern = "*" + ext
 		ret info, true
 	}
 
-	// Credential stores, cloud configs, Terraform state, SQLite dumps
-	if lower == ".netrc" or lower == ".npmrc" or lower == ".pypirc" or lower == ".htpasswd" or lower == ".dockercfg" or lower == "kubeconfig" or lower == "credentials.json" or lower == "secrets.json" or lower == "secrets.yml" or lower == "secrets.yaml" or strings.HasSuffix(lowerPath, ".aws/credentials")
+	// Credential stores, cloud configs, Terraform state/vars, SQLite dumps
+	if lower == ".netrc" or lower == ".npmrc" or lower == ".pypirc" or lower == ".htpasswd" or lower == ".dockercfg" or lower == ".pgpass" or lower == ".my.cnf" or lower == "kubeconfig" or lower == "credentials.json" or lower == "secrets.json" or lower == "secrets.yml" or lower == "secrets.yaml" or strings.HasSuffix(lowerPath, ".aws/credentials") or strings.HasSuffix(lowerPath, ".docker/config.json")
 	{
 		info = new SensitiveFileInfo
 		info.ruleId = "FILE-CRED-STORE"
@@ -605,18 +605,26 @@ fn matchSensitiveFilename(relPath:string) SensitiveFileInfo, bool
 		info.detail = "Sensitive credential/configuration file '" + base + "' found in the repository."
 		info.howToFix = "Keep credential files out of version control, add '" + base + "' to .gitignore, and rotate any credentials inside if previously committed."
 		info.gitignorePattern = base
+		if strings.HasSuffix(lowerPath, ".docker/config.json")
+		{
+			info.gitignorePattern = ".docker/config.json"
+		}
 		ret info, true
 	}
 
-	if strings.HasSuffix(lower, ".tfstate") or strings.HasSuffix(lower, ".tfstate.backup")
+	if strings.HasSuffix(lower, ".tfstate") or strings.HasSuffix(lower, ".tfstate.backup") or strings.HasSuffix(lower, ".tfvars")
 	{
 		info = new SensitiveFileInfo
 		info.ruleId = "FILE-TFSTATE"
-		info.title = "Terraform State File"
+		info.title = "Terraform State or Variable File"
 		info.severity = SevHigh
-		info.detail = "Terraform state files often store plaintext secrets and resource passwords."
-		info.howToFix = "Use an encrypted remote backend for Terraform state, add '*.tfstate*' to .gitignore, and remove local state files from Git."
+		info.detail = "Terraform state and .tfvars files often store plaintext secrets and resource passwords."
+		info.howToFix = "Use an encrypted remote backend for Terraform state, add '*.tfstate*' and '*.tfvars' to .gitignore, and remove local files from Git."
 		info.gitignorePattern = "*.tfstate*"
+		if strings.HasSuffix(lower, ".tfvars")
+		{
+			info.gitignorePattern = "*.tfvars"
+		}
 		ret info, true
 	}
 
@@ -635,41 +643,58 @@ fn matchSensitiveFilename(relPath:string) SensitiveFileInfo, bool
 	ret new SensitiveFileInfo, false
 }
 
-// matchGenericSecretAssignment checks for generic `key = "literal"` or unquoted
-// `.env`-style `KEY=literal` assignments of password/token/secret variables.
-// Returns (matchedSubstring, valueLiteral, varName, found).
-fn matchGenericSecretAssignment(line:string) string, string, string, bool
+// GenericAssignMatch represents one generic secret assignment found on a line.
+class GenericAssignMatch
 {
-	// 1. Quoted assignment in code or config.
-	pat = "([A-Za-z0-9_.-]*(api_key|apikey|api_secret|access_token|auth_token|client_secret|secret_key|private_key|password|passwd|db_password|bearer_token)[A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*[\"']([^\"' \t\r\n]{12,})[\"']"
-	sub, e = regex.FindSubmatch(pat, line)
-	if e == nil and len(sub) >= 4
+	varName:string
+	value:string
+
+	fn init(varName:string, value:string)
 	{
-		ret sub[0], sub[3], sub[1], true
+		self.varName = varName
+		self.value = value
 	}
+}
+
+// matchGenericSecretAssignments finds all generic `key = "literal"` or unquoted
+// `.env`-style `KEY=literal` assignments of password/token/secret variables on
+// a line, including multi-field JSON/config lines.
+fn matchGenericSecretAssignments(line:string) []GenericAssignMatch
+{
+	out = new([]GenericAssignMatch)
 	lowerLine = toLowerASCII(line)
-	idx, ie = regex.FindSubmatchIndex(pat, lowerLine)
-	if ie == nil and len(idx) >= 8
+	data = strbytes(line)
+
+	// 1. Quoted assignments in code or JSON/YAML/TOML config (supports spaces/passphrases).
+	pat = "([a-z0-9_.-]{0,32}(api_key|apikey|api_secret|access_token|auth_token|client_secret|secret_key|private_key|password|passwd|db_password|bearer_token|jwt_secret|signing_key|encryption_key|session_secret|webhook_secret|master_key|app_secret)[a-z0-9_.-]{0,24})\"?[ \t]*[:=][ \t]*[\"']([^\"'\r\n]{8,128})[\"']"
+	allIdx, ie = regex.FindAllSubmatchIndex(pat, lowerLine)
+	if ie == nil
 	{
-		data = strbytes(line)
-		full = sliceBytes(data, idx[0], idx[1])
-		varName = sliceBytes(data, idx[2], idx[3])
-		val = sliceBytes(data, idx[6], idx[7])
-		ret full, val, varName, true
+		for idx = allIdx
+		{
+			if len(idx) >= 8
+			{
+				varName = sliceBytes(data, idx[2], idx[3])
+				val = sliceBytes(data, idx[6], idx[7])
+				append(out, new GenericAssignMatch(varName, val))
+			}
+		}
+	}
+	if len(out) > 0
+	{
+		ret out
 	}
 
-	// 2. Unquoted .env / INI / shell assignment (e.g. API_KEY=supersecretvalue).
-	envPat = "^[ \t]*(export[ \t]+)?([A-Za-z0-9_.-]*(api_key|apikey|api_secret|access_token|auth_token|client_secret|secret_key|private_key|password|passwd|db_password|bearer_token)[A-Za-z0-9_.-]*)[ \t]*=[ \t]*([^ \t\r\n#\"']{12,})"
+	// 2. Unquoted .env / INI / shell assignment (e.g. DB_PASSWORD=P@ssw0rd!).
+	envPat = "^[ \t]*(export[ \t]+)?([a-z0-9_.-]{0,32}(api_key|apikey|api_secret|access_token|auth_token|client_secret|secret_key|private_key|password|passwd|db_password|bearer_token|jwt_secret|signing_key|encryption_key|session_secret|webhook_secret|master_key|app_secret)[a-z0-9_.-]{0,24})[ \t]*=[ \t]*([^ \t\r\n#\"']{8,128})"
 	envIdx, ee = regex.FindSubmatchIndex(envPat, lowerLine)
 	if ee == nil and len(envIdx) >= 10
 	{
-		data = strbytes(line)
-		full = sliceBytes(data, envIdx[0], envIdx[1])
 		varName = sliceBytes(data, envIdx[4], envIdx[5])
 		val = sliceBytes(data, envIdx[8], envIdx[9])
-		ret full, val, varName, true
+		append(out, new GenericAssignMatch(varName, val))
 	}
-	ret "", "", "", false
+	ret out
 }
 
 // toLowerASCII lowercases only ASCII A-Z bytes in s, guaranteeing exact
