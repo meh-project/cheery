@@ -165,6 +165,14 @@ fn isTestVectorPath(relPath:string) bool
 	{
 		ret true
 	}
+	if strings.Contains(lower, "/tests/") or strings.HasPrefix(lower, "tests/") or strings.Contains(lower, "__tests__")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "/test/") or strings.HasPrefix(lower, "test/")
+	{
+		ret true
+	}
 	if strings.Contains(lower, "/fixtures/") or strings.HasPrefix(lower, "fixtures/") or strings.Contains(lower, "__fixtures__")
 	{
 		ret true
@@ -602,6 +610,25 @@ fn isSystemOrGenericHomePath(rawPath:string) bool
 	if user == ""
 	{
 		ret false
+	}
+	// Dotfiles/dotdirs (e.g. /home/.config/, /Users/.DS_Store) are not usernames.
+	if strings.HasPrefix(user, ".")
+	{
+		ret true
+	}
+	// Generic non-username file/directory nouns used in docs or single-user layouts.
+	if user == "file" or user == "files" or user == "out" or user == "output" or user == "tmp" or user == "temp" or user == "data" or user == "cache" or user == "config" or user == "log" or user == "logs" or user == "bin" or user == "src" or user == "work" or user == "doc" or user == "docs" or user == "example" or user == "sample"
+	{
+		ret true
+	}
+	// Files with common extensions directly under /Users/ or C:\Users\ (no trailing slash).
+	if !strings.HasSuffix(lower, "/")
+	{
+		ext = filepath.Ext(user)
+		if ext == ".pem" or ext == ".crt" or ext == ".key" or ext == ".bak" or ext == ".tmp" or ext == ".log" or ext == ".txt" or ext == ".md" or ext == ".json" or ext == ".yaml" or ext == ".yml" or ext == ".conf" or ext == ".cfg" or ext == ".ini" or ext == ".sh" or ext == ".c" or ext == ".h" or ext == ".meh" or ext == ".go" or ext == ".py"
+		{
+			ret true
+		}
 	}
 	// Web, service, daemon, and deployment accounts.
 	if user == "www" or user == "www-data" or user == "nginx" or user == "apache" or user == "httpd" or user == "caddy"

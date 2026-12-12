@@ -518,3 +518,49 @@ fn testThoroughAuditFixes(t:test.Tester)
 	removeTempTestDir(gitDir)
 	removeTempTestDir(dir)
 }
+
+fn testHomePathAndTestDirSuppression(t:test.Tester)
+{
+	t.expect(isTestVectorPath("tests/foreground/entry.meh"), "top-level tests/ recognised as test path")
+	t.expect(isTestVectorPath("sdk/tests/publish.c"), "nested tests/ recognised as test path")
+	t.expect(isTestVectorPath("pkg/test/helper.c"), "nested test/ recognised as test path")
+	t.expect(isSystemOrGenericHomePath("/home/.config/app"), "dotdir under /home/ suppressed")
+	t.expect(isSystemOrGenericHomePath("/home/file/sub"), "generic /home/file/ suppressed")
+	t.expect(!isSystemOrGenericHomePath("/home/jdoe/src/app"), "personal /home/jdoe/ still flagged")
+
+	dir = makeTempTestDir("home-single-user")
+	os.Run(["mkdir", "-p", filepath.Join2(dir, "programs/fetch")])
+	os.Run(["mkdir", "-p", filepath.Join2(dir, "tests/foreground")])
+	os.Run(["mkdir", "-p", filepath.Join2(dir, "sdk/tests")])
+
+	readme = "fetch -4 -o /home/file https://example.com/file\n"
+	readme = readme + "fetch --cacert /home/private-ca.pem -o /home/file https://private.example/file\n"
+	readme = readme + "cat /home/.msh_history /home/prod-copy\n"
+	os.Writefile(filepath.Join2(dir, "programs/fetch/README.md"), readme)
+
+	testCode = "path = \"/home/relative/nested\"\n"
+	testCode = testCode + "other = \"/home/b/file\"\n"
+	fakeAws = "AKIA" + "9K7M2P4Q8R1S3T5V"
+	testCode = testCode + "key = \"" + fakeAws + "\"\n"
+	os.Writefile(filepath.Join2(dir, "tests/foreground/programs.meh"), testCode)
+	os.Writefile(filepath.Join2(dir, "sdk/tests/publish.c"), "p = \"/home/publish-other-volume\";\n")
+	os.Writefile(filepath.Join2(dir, "app.conf"), "workspace = /home/jdoe/src/app\n")
+
+	opts = new ScanOptions
+	opts.root = dir
+	opts.noGit = true
+	res, e = ScanDirectory(opts)
+	t.expect(e == nil, "home-single-user scan succeeded")
+	t.equal(len(res.findings), 2, "only personal /home/jdoe/src/app and real AWS key in tests/ flagged")
+	t.expect(hasRule(res.findings, "LEAK-HOME-PATH"), "personal /home/jdoe/src/app still detected")
+	t.expect(hasRule(res.findings, "SEC-AWS-ACCESS-KEY"), "real secret inside tests/ still detected")
+	for f = res.findings
+	{
+		if f.ruleId == "LEAK-HOME-PATH"
+		{
+			t.equalStr(f.path, "app.conf", "LEAK-HOME-PATH only fired on app.conf")
+		}
+	}
+
+	removeTempTestDir(dir)
+}

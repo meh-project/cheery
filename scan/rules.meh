@@ -414,7 +414,7 @@ fn buildContentRules() []ContentRule
 		CatInfoLeak,
 		SevMedium,
 		ConfHigh,
-		"(/Users/[A-Za-z0-9._-]+/?|/home/[A-Za-z0-9._-]+/?|[Cc]:(\\\\|/)[Uu]sers(\\\\|/)[A-Za-z0-9._-]+(\\\\|/)?)",
+		"(/Users/[A-Za-z0-9._-]+/?|/home/[A-Za-z0-9._-]+/|[Cc]:(\\\\|/)[Uu]sers(\\\\|/)[A-Za-z0-9._-]+(\\\\|/)?)",
 		["/Users/", "/home/", ":\\Users\\", ":/Users/", ":\\users\\", ":/users/"],
 		false,
 		false,
