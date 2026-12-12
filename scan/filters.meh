@@ -1,0 +1,418 @@
+@mod scan
+@inc filepath
+@inc os
+@inc strings
+
+// IgnoreRules holds patterns loaded from .cheeryignore and built-in defaults.
+class IgnoreRules
+{
+	patterns:[]string
+
+	fn init()
+	{
+		self.patterns = new([]string)
+	}
+
+	fn add(pat:string)
+	{
+		trimmed = strings.Trim(pat)
+		if trimmed == "" or strings.HasPrefix(trimmed, "#")
+		{
+			ret
+		}
+		append(self.patterns, trimmed)
+	}
+
+	// shouldIgnore reports whether relPath matches any .cheeryignore rule.
+	fn shouldIgnore(relPath:string, isDir:bool) bool
+	{
+		norm = normalizePath(relPath)
+		base = filepath.Base(norm)
+		for pat = self.patterns
+		{
+			p = normalizePath(pat)
+			dirOnly = false
+			if strings.HasSuffix(p, "/")
+			{
+				dirOnly = true
+				p = strings.TrimSuffix(p, "/")
+			}
+			if dirOnly and !isDir
+			{
+				if norm == p or strings.HasPrefix(norm, p + "/")
+				{
+					ret true
+				}
+				continue
+			}
+			if norm == p or base == p
+			{
+				ret true
+			}
+			if strings.HasPrefix(norm, p + "/")
+			{
+				ret true
+			}
+			matchedFull, _ = filepath.Match(p, norm)
+			if matchedFull
+			{
+				ret true
+			}
+			matchedBase, _ = filepath.Match(p, base)
+			if matchedBase
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+}
+
+// loadIgnoreRules reads <root>/.cheeryignore if present.
+fn loadIgnoreRules(root:string) IgnoreRules
+{
+	rules = new IgnoreRules
+	ignorePath = filepath.Join2(root, ".cheeryignore")
+	if !os.Exists(ignorePath)
+	{
+		ret rules
+	}
+	content, e = os.Readfile(ignorePath)
+	if e != nil
+	{
+		ret rules
+	}
+	for line = strings.Split(content, "\n")
+	{
+		rules.add(line)
+	}
+	ret rules
+}
+
+// normalizePath converts backslashes to forward slashes and strips leading "./".
+fn normalizePath(p:string) string
+{
+	s = strings.Replace(p, "\\", "/")
+	for strings.HasPrefix(s, "./")
+	{
+		s = strings.TrimPrefix(s, "./")
+	}
+	ret s
+}
+
+// isDefaultSkipDir reports directories skipped by default during traversal.
+fn isDefaultSkipDir(name:string) bool
+{
+	if name == ".git" or name == "node_modules" or name == "vendor"
+	{
+		ret true
+	}
+	if name == ".venv" or name == "venv" or name == "__pycache__"
+	{
+		ret true
+	}
+	if name == "target" or name == "dist" or name == "build"
+	{
+		ret true
+	}
+	if name == ".next" or name == ".nuxt" or name == ".cache"
+	{
+		ret true
+	}
+	if name == ".idea" or name == "Pods" or name == ".gradle"
+	{
+		ret true
+	}
+	if name == ".terraform" or name == ".mypy_cache" or name == ".pytest_cache"
+	{
+		ret true
+	}
+	ret false
+}
+
+// isTestVectorPath reports whether relPath looks like a cryptographic test vector
+// suite (e.g. Wycheproof, NIST KATs) or test/fixture/example directory.
+fn isTestVectorPath(relPath:string) bool
+{
+	lower = strings.ToLower(normalizePath(relPath))
+	if strings.Contains(lower, "wycheproof")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "testvector") or strings.Contains(lower, "test_vector") or strings.Contains(lower, "test-vector")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "/kat/") or strings.HasPrefix(lower, "kat/")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "/testdata/") or strings.HasPrefix(lower, "testdata/")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "/fixtures/") or strings.HasPrefix(lower, "fixtures/") or strings.Contains(lower, "__fixtures__")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "/mocks/") or strings.HasPrefix(lower, "mocks/") or strings.Contains(lower, "__mocks__")
+	{
+		ret true
+	}
+	base = filepath.Base(lower)
+	if strings.Contains(base, "_test.") or strings.Contains(base, ".test.") or strings.Contains(base, ".spec.") or strings.HasPrefix(base, "test_")
+	{
+		ret true
+	}
+	if strings.Contains(base, "wycheproof") or strings.Contains(base, "vectors")
+	{
+		ret true
+	}
+	ret false
+}
+
+// isWycheproofContent detects Wycheproof or standard cryptographic KAT JSON/source
+// files by their structural markers to avoid false positives on test keys and hex vectors.
+fn isWycheproofContent(content:string) bool
+{
+	if strings.Contains(content, "\"testGroups\"") and (strings.Contains(content, "\"tcId\"") or strings.Contains(content, "\"generatorVersion\""))
+	{
+		ret true
+	}
+	if strings.Contains(content, "Wycheproof") or strings.Contains(content, "wycheproof")
+	{
+		if strings.Contains(content, "testGroups") or strings.Contains(content, "schema") or strings.Contains(content, "vector")
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// isLineIgnored checks for inline `cheery:ignore` or `cheery:ignore <RULE-ID>`
+// comments on the current or previous line.
+fn isLineIgnored(line:string, prevLine:string, ruleId:string) bool
+{
+	if hasIgnoreDirective(line, ruleId)
+	{
+		ret true
+	}
+	if hasIgnoreDirective(prevLine, ruleId)
+	{
+		ret true
+	}
+	ret false
+}
+
+fn hasIgnoreDirective(text:string, ruleId:string) bool
+{
+	if text == ""
+	{
+		ret false
+	}
+	lower = strings.ToLower(text)
+	marker = "cheery:ignore"
+	if !strings.Contains(lower, marker)
+	{
+		ret false
+	}
+	// Check if specific rule IDs are listed after cheery:ignore.
+	parts = strings.Split(lower, marker)
+	if len(parts) < 2
+	{
+		ret true
+	}
+	after = strings.Trim(parts[1])
+	if after == "" or strings.HasPrefix(after, "-") or strings.HasPrefix(after, "#") or strings.HasPrefix(after, "//") or strings.HasPrefix(after, "*/")
+	{
+		ret true
+	}
+	// If the next token looks like a rule ID (contains '-'), require a match.
+	tokens = strings.Split(after, " ")
+	first = cleanIgnoreToken(tokens[0])
+	if !strings.Contains(first, "-")
+	{
+		// Plain prose comment after cheery:ignore -> blanket ignore.
+		ret true
+	}
+	target = strings.ToLower(ruleId)
+	for tok = tokens
+	{
+		if cleanIgnoreToken(tok) == target
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn cleanIgnoreToken(tok:string) string
+{
+	clean = strings.Trim(tok)
+	clean = strings.TrimSuffix(clean, "*/")
+	clean = strings.TrimSuffix(clean, "\"")
+	clean = strings.TrimSuffix(clean, "'")
+	clean = strings.TrimSuffix(clean, "\\n")
+	clean = strings.TrimSuffix(clean, "\\r")
+	clean = strings.TrimSuffix(clean, ",")
+	clean = strings.TrimSuffix(clean, ";")
+	clean = strings.TrimSuffix(clean, ")")
+	clean = strings.TrimSuffix(clean, "\"")
+	ret clean
+}
+
+// isPlaceholderValue detects synthetic, example, and documentation values
+// commonly generated in docs, tests, and templates.
+fn isPlaceholderValue(val:string) bool
+{
+	v = strings.Trim(val)
+	if v == ""
+	{
+		ret true
+	}
+	lower = strings.ToLower(v)
+
+	// Template or environment variable interpolation rather than a literal secret.
+	if strings.Contains(v, "${") or strings.Contains(v, "$(") or strings.Contains(v, "{{")
+	{
+		ret true
+	}
+	if strings.HasPrefix(v, "<") and strings.HasSuffix(v, ">")
+	{
+		ret true
+	}
+	if strings.HasPrefix(v, "$")
+	{
+		ret true
+	}
+
+	// Well-known documentation examples and test prefixes.
+	if v == "AKIAIOSFODNN7EXAMPLE" or v == "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	{
+		ret true
+	}
+	if strings.HasPrefix(lower, "sk_test_") or strings.HasPrefix(lower, "pk_test_") or strings.HasPrefix(lower, "rk_test_")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "example") or strings.Contains(lower, "placeholder")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "changeme") or strings.Contains(lower, "replace_me") or strings.Contains(lower, "replace-me")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "your_") or strings.Contains(lower, "your-") or strings.Contains(lower, "insert_")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "dummy") or strings.Contains(lower, "fake") or strings.Contains(lower, "sample")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "redacted") or strings.Contains(lower, "not_a_real") or strings.Contains(lower, "not-a-real")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "xxxx") or strings.Contains(lower, "00000000") or strings.Contains(lower, "11111111") or strings.Contains(lower, "12345678")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "deadbeef") or strings.Contains(lower, "cafebabe") or strings.Contains(lower, "0123456789")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "abcdef01") or strings.Contains(lower, "abcdefgh")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "test_key") or strings.Contains(lower, "test-key") or strings.Contains(lower, "test_secret") or strings.Contains(lower, "test_token")
+	{
+		ret true
+	}
+	// Repeating single character (e.g. "aaaaaaaaaaaa").
+	if isRepeatedChar(v)
+	{
+		ret true
+	}
+	ret false
+}
+
+// isRepeatedChar reports whether s consists of 2 or fewer distinct bytes.
+fn isRepeatedChar(s:string) bool
+{
+	data = strbytes(s)
+	n = len(data)
+	if n < 6
+	{
+		ret false
+	}
+	first = data[0]
+	second = byte(0)
+	hasSecond = false
+	for i = int64(1); i < n; i += 1
+	{
+		b = data[i]
+		if b == first
+		{
+			continue
+		}
+		if !hasSecond
+		{
+			second = b
+			hasSecond = true
+			continue
+		}
+		if b != second
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// isDocOrExampleIP reports RFC 5737 documentation IPs and loopback/unspecified addresses.
+fn isDocOrExampleIP(ip:string) bool
+{
+	if strings.HasPrefix(ip, "127.") or ip == "0.0.0.0"
+	{
+		ret true
+	}
+	if strings.HasPrefix(ip, "192.0.2.") or strings.HasPrefix(ip, "198.51.100.") or strings.HasPrefix(ip, "203.0.113.")
+	{
+		ret true
+	}
+	if ip == "10.0.0.1" or ip == "192.168.0.1" or ip == "192.168.1.1"
+	{
+		ret true
+	}
+	ret false
+}
+
+// isLockOrGeneratedFile reports lockfiles and generated files that produce noise.
+fn isLockOrGeneratedFile(base:string) bool
+{
+	lower = strings.ToLower(base)
+	if lower == "package-lock.json" or lower == "yarn.lock" or lower == "pnpm-lock.yaml"
+	{
+		ret true
+	}
+	if lower == "cargo.lock" or lower == "go.sum" or lower == "poetry.lock" or lower == "composer.lock"
+	{
+		ret true
+	}
+	if lower == "gemfile.lock" or lower == "flake.lock"
+	{
+		ret true
+	}
+	if strings.HasSuffix(lower, ".min.js") or strings.HasSuffix(lower, ".min.css") or strings.HasSuffix(lower, ".map")
+	{
+		ret true
+	}
+	if strings.HasSuffix(lower, ".svg") or strings.HasSuffix(lower, ".wasm")
+	{
+		ret true
+	}
+	ret false
+}

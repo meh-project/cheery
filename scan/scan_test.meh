@@ -1,0 +1,215 @@
+@mod scan
+@inc filepath
+@inc json
+@inc os
+@inc strings
+@inc test
+
+fn makeTempTestDir(name:string) string
+{
+	dir = filepath.Join2("/tmp", "cheery-unit-" + name + "-" + clock().str())
+	os.Run(["mkdir", "-p", dir])
+	ret dir
+}
+
+fn removeTempTestDir(dir:string)
+{
+	if strings.HasPrefix(dir, "/tmp/cheery-unit-")
+	{
+		os.Run(["rm", "-rf", dir])
+	}
+}
+
+fn hasRule(findings:[]Finding, ruleId:string) bool
+{
+	for f = findings
+	{
+		if f.ruleId == ruleId
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn testRedactionAndEntropy(t:test.Tester)
+{
+	raw = "ghp_" + "9Z8y7X6w5V4u3T2s1R0q9P8o7N6m5L4k3J2h"
+	redacted = redactSecret(raw)
+	t.expect(!strings.Contains(redacted, "9Z8y7X6w5V4u"), "raw middle must be masked")
+	t.expect(strings.Contains(redacted, "****"), "redacted value contains mask")
+	t.equalStr(redactSecret("short"), "[REDACTED]", "short secrets fully redacted")
+
+	line = "token = \"" + raw + "\""
+	snip = redactLine(line, raw)
+	t.expect(!strings.Contains(snip, raw), "snippet never contains raw secret")
+
+	lowEnt = shannonEntropy("aaaaaaaaaaaaaaaaaaaaaaaa")
+	highEnt = shannonEntropy("aB9$kL2#mN7@pQ4!rS8^tU1&vW5*xY3z")
+	t.expect(lowEnt < 0.5, "repeated chars have near-zero entropy")
+	t.expect(highEnt > 4.5, "random-looking secret has high entropy")
+}
+
+fn testGitURLParsing(t:test.Tester)
+{
+	t.expect(IsGitURL("https://github.com/org/repo"), "https github URL")
+	t.expect(IsGitURL("git@github.com:org/repo.git"), "ssh git URL")
+	t.expect(IsGitURL("github.com/org/repo"), "bare github.com link")
+	t.expect(!IsGitURL("./local/dir"), "local relative dir is not a git URL")
+	t.expect(!IsGitURL("/tmp/project"), "local absolute dir is not a git URL")
+
+	url1, br1 = parseGitTarget("https://github.com/org/repo/tree/develop/")
+	t.equalStr(url1, "https://github.com/org/repo", "tree URL strips branch path")
+	t.equalStr(br1, "develop", "tree URL extracts branch")
+
+	url2, br2 = parseGitTarget("github.com/org/repo")
+	t.equalStr(url2, "https://github.com/org/repo", "bare github link gets https scheme")
+	t.equalStr(br2, "", "default branch empty")
+}
+
+fn testSecretAndLeakDetection(t:test.Tester)
+{
+	dir = makeTempTestDir("detect")
+	// Build synthetic tokens dynamically so test source itself does not look like live creds.
+	fakeAws = "AKIA" + "9K7M2P4Q8R1S3T5V"
+	fakeGh = "ghp_" + "9Z8y7X6w5V4u3T2s1R0q9P8o7N6m5L4k3J2h"
+	fakeAnthropic = "sk-ant-api03-" + "K9mP2qR7tV4wX8yZ1nB5cD6fG3hJ0kL9mN2p"
+	fakePem = "-----BEGIN RSA " + "PRIVATE KEY-----"
+	fakeDb = "postgres://admin:S3cur3P4ssw0rd!@db.prod.internal:5432/app"
+	fakeHome = "/Users/jdoe/projects/secret-app/config.yaml"
+
+	src = "aws = \"" + fakeAws + "\"\n"
+	src = src + "gh = \"" + fakeGh + "\"\n"
+	src = src + "ant = \"" + fakeAnthropic + "\"\n"
+	src = src + fakePem + "\n"
+	src = src + "db_url = \"" + fakeDb + "\"\n"
+	src = src + "cfg = \"" + fakeHome + "\"\n"
+	src = src + "tls = { InsecureSkipVerify: true }\n"
+	src = src + "console.log(process.env)\n"
+
+	os.Writefile(filepath.Join2(dir, "app.js"), src)
+
+	opts = new ScanOptions
+	opts.root = dir
+	opts.noGit = true
+	res, e = ScanDirectory(opts)
+	t.expect(e == nil, "scanDirectory succeeded")
+
+	t.expect(hasRule(res.findings, "SEC-AWS-ACCESS-KEY"), "detected AWS key")
+	t.expect(hasRule(res.findings, "SEC-GITHUB-TOKEN"), "detected GitHub token")
+	t.expect(hasRule(res.findings, "SEC-ANTHROPIC-KEY"), "detected Anthropic key")
+	t.expect(hasRule(res.findings, "KEY-PEM-PRIVATE"), "detected PEM private key")
+	t.expect(hasRule(res.findings, "SEC-URI-CREDENTIALS"), "detected URI credentials")
+	t.expect(hasRule(res.findings, "LEAK-HOME-PATH"), "detected hardcoded home path")
+	t.expect(hasRule(res.findings, "PRACTICE-TLS-SKIP"), "detected TLS skip verify")
+	t.expect(hasRule(res.findings, "PRACTICE-ENV-DUMP"), "detected process.env dump")
+
+	// Verify JSON report is valid and never leaks raw secrets.
+	jsonText = buildJsonReport(res, dir)
+	parsed, pe = json.Parse(jsonText)
+	t.expect(pe == nil, "JSON report parses cleanly")
+	t.expect(parsed.IsObject(), "JSON root is object")
+	t.expect(!strings.Contains(jsonText, fakeAws), "JSON output never contains raw AWS key")
+	t.expect(!strings.Contains(jsonText, fakeGh), "JSON output never contains raw GitHub token")
+	t.expect(!strings.Contains(jsonText, fakeAnthropic), "JSON output never contains raw Anthropic key")
+
+	removeTempTestDir(dir)
+}
+
+fn testWycheproofAndPlaceholderSuppression(t:test.Tester)
+{
+	dir = makeTempTestDir("wycheproof")
+
+	// 1. Wycheproof-style cryptographic test vector JSON file.
+	wyche = "{\n"
+	wyche = wyche + "  \"algorithm\": \"ECDSA\",\n"
+	wyche = wyche + "  \"generatorVersion\": \"0.9\",\n"
+	wyche = wyche + "  \"testGroups\": [\n"
+	wyche = wyche + "    {\n"
+	wyche = wyche + "      \"privateKeyPem\": \"-----BEGIN EC " + "PRIVATE KEY-----\\nMHcCAQEE...\",\n"
+	wyche = wyche + "      \"tests\": [{ \"tcId\": 1, \"secret\": \"9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a3928\" }]\n"
+	wyche = wyche + "    }\n"
+	wyche = wyche + "  ]\n"
+	wyche = wyche + "}\n"
+	os.Writefile(filepath.Join2(dir, "ecdsa_secp256r1_test.json"), wyche)
+
+	// 2. Placeholders and inline cheery:ignore in regular code.
+	code = "aws_example = \"AKIAIOSFODNN7EXAMPLE\"\n"
+	code = code + "stripe_test = \"sk_test_51N9x8Y7z6A5b4C3d2E1f0G9h8I7j\"\n"
+	code = code + "api_key = \"${MY_API_KEY}\"\n"
+	code = code + "db = \"postgres://user:pass@localhost:5432/dev\"\n"
+	code = code + "home = \"/Users/dev/ok\" // cheery:ignore LEAK-HOME-PATH\n"
+	os.Writefile(filepath.Join2(dir, "docs_example.js"), code)
+
+	// 3. File ignored via .cheeryignore.
+	os.Writefile(filepath.Join2(dir, ".cheeryignore"), "ignored_dir/\n")
+	os.Run(["mkdir", "-p", filepath.Join2(dir, "ignored_dir")])
+	os.Writefile(filepath.Join2(dir, "ignored_dir/leak.txt"), "path = /Users/hidden/secret\n")
+
+	opts = new ScanOptions
+	opts.root = dir
+	opts.noGit = true
+	res, e = ScanDirectory(opts)
+	t.expect(e == nil, "scanDirectory on fixtures succeeded")
+	t.equal(len(res.findings), 0, "Wycheproof vectors, placeholders, inline ignores, and .cheeryignore produce 0 findings")
+
+	// With --include-tests, the Wycheproof PEM key should be reported.
+	opts.includeTests = true
+	resStrict, e2 = ScanDirectory(opts)
+	t.expect(e2 == nil, "scanDirectory with includeTests succeeded")
+	t.expect(hasRule(resStrict.findings, "KEY-PEM-PRIVATE"), "includeTests surfaces PEM in test vectors")
+
+	removeTempTestDir(dir)
+}
+
+fn testAutoFixes(t:test.Tester)
+{
+	dir = makeTempTestDir("fixes")
+
+	// Create a .env file and a source file with a hardcoded home path.
+	os.Writefile(filepath.Join2(dir, ".env"), "# App config\nAPI_KEY=supersecretvalue123456\nDB_PASS=mysecretpass\n")
+	os.Writefile(filepath.Join2(dir, "config.sh"), "DATA_DIR=/Users/alice/data\n")
+
+	// Test FixEnvExample.
+	fEnv = new Finding
+	fEnv.fixKind = FixEnvExample
+	fEnv.fixTarget = ".env"
+	fEnv.fixReplacement = ".env"
+	e1 = applySingleFix(dir, fEnv)
+	t.expect(e1 == nil, "FixEnvExample succeeds")
+
+	gi, _ = os.Readfile(filepath.Join2(dir, ".gitignore"))
+	t.expect(strings.Contains(gi, ".env"), ".gitignore updated with .env")
+
+	ex, _ = os.Readfile(filepath.Join2(dir, ".env.example"))
+	t.expect(strings.Contains(ex, "API_KEY="), ".env.example keeps variable names")
+	t.expect(!strings.Contains(ex, "supersecretvalue123456"), ".env.example strips secret values")
+
+	// Test FixReplaceLine.
+	fLine = new Finding
+	fLine.path = "config.sh"
+	fLine.line = 1
+	fLine.fixKind = FixReplaceLine
+	fLine.fixTarget = "/Users/alice/"
+	fLine.fixReplacement = "~/"
+	e2 = applySingleFix(dir, fLine)
+	t.expect(e2 == nil, "FixReplaceLine succeeds")
+
+	cfg, _ = os.Readfile(filepath.Join2(dir, "config.sh"))
+	t.equalStr(cfg, "DATA_DIR=~/data\n", "hardcoded home path replaced cleanly")
+
+	// Test FixGitUntrack in an actual temp git repo.
+	os.Run(["git", "-C", dir, "init", "-q"])
+	os.Run(["git", "-C", dir, "add", "-f", ".env"])
+	fGit = new Finding
+	fGit.fixKind = FixGitUntrack
+	fGit.fixTarget = ".env"
+	fGit.fixReplacement = ".env"
+	e3 = applySingleFix(dir, fGit)
+	t.expect(e3 == nil, "FixGitUntrack succeeds")
+
+	lsRes, _ = os.Run(["git", "-C", dir, "ls-files"])
+	t.expect(!strings.Contains(lsRes[0], ".env"), ".env untracked from Git index")
+
+	removeTempTestDir(dir)
+}

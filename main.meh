@@ -1,18 +1,126 @@
 @inc args
+@inc strings
+@inc scan
+
+const cheeryVersion:string = "0.1.0"
 
 fn main()
 {
-	root = new args.Command("greet", "Greet someone")
-	root.addStr("n", "name", "Name to greet", "world")
-	root.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	root = new args.Command("cheery", "Scan directories or public Git repositories for secrets and information leaks")
+	root.addFlag("f", "fix", "Offer to apply available automatic fixes interactively")
+	root.addFlag("n", "dry-run", "Preview automatic fixes without modifying files")
+	root.addFlag("y", "yes", "Apply automatic fixes without prompting (use with --fix)")
+	root.addFlag("j", "json", "Output scan results as JSON")
+	root.addFlag("s", "strict", "Enable stricter heuristics (private IPs, emails, lower entropy threshold)")
+	root.addFlag("t", "include-tests", "Include test fixtures and cryptographic test vectors (e.g. Wycheproof)")
+	root.addFlag("G", "no-git", "Skip Git tracked and untracked file hygiene checks")
+	root.addStr("m", "min-severity", "Minimum severity to report (info, low, medium, high, critical)", scan.SevLow)
+	root.addStr("F", "fail-on", "Minimum severity for non-zero exit code (info, low, medium, high, critical, none)", scan.SevLow)
+	root.addFlag("C", "no-color", "Disable ANSI colours in terminal output")
+	root.addFlag("V", "version", "Print version and exit")
+	root.addPos("target", "Directory, file, or public Git URL to scan (default: .)", false)
+
+	root.setHandler(fn (opt:args.ArgParser, positionals:[]string) error
 	{
-		println("Hello, {}!", opt.getStr("name"))
+		if opt.getBool("version")
+		{
+			println("cheery {}", cheeryVersion)
+			ret nil
+		}
+
+		opts = new scan.ScanOptions
+		opts.fix = opt.getBool("fix")
+		opts.dryRun = opt.getBool("dry-run")
+		opts.yes = opt.getBool("yes")
+		opts.jsonOut = opt.getBool("json")
+		opts.strict = opt.getBool("strict")
+		opts.includeTests = opt.getBool("include-tests")
+		opts.noGit = opt.getBool("no-git")
+		opts.minSeverity = strings.ToLower(strings.Trim(opt.getStr("min-severity")))
+		opts.failOn = strings.ToLower(strings.Trim(opt.getStr("fail-on")))
+		opts.noColor = opt.getBool("no-color")
+
+		if !scan.IsValidSeverity(opts.minSeverity, false)
+		{
+			ret error("invalid --min-severity: " + opts.minSeverity + " (expected info, low, medium, high, or critical)")
+		}
+		if !scan.IsValidSeverity(opts.failOn, true)
+		{
+			ret error("invalid --fail-on: " + opts.failOn + " (expected info, low, medium, high, critical, or none)")
+		}
+
+		target = "."
+		posTarget = opt.getPosStr("target")
+		if posTarget != ""
+		{
+			target = posTarget
+		}
+		else if len(positionals) > 0
+		{
+			target = positionals[0]
+		}
+
+		displayTarget = target
+		tempRepoDir = ""
+		isRemote = scan.IsGitURL(target)
+
+		if isRemote
+		{
+			if !opts.jsonOut
+			{
+				println("Cloning {}...", target)
+			}
+			clonedDir, ce = scan.CloneRemoteRepo(target)
+			if ce != nil
+			{
+				ret ce
+			}
+			tempRepoDir = clonedDir
+			opts.root = clonedDir
+		}
+		else
+		{
+			opts.root = target
+		}
+
+		result, se = scan.ScanDirectory(opts)
+		if se != nil
+		{
+			scan.CleanupTempRepo(tempRepoDir)
+			ret se
+		}
+
+		scan.PrintReport(result, opts, displayTarget)
+
+		if opts.fix or opts.dryRun
+		{
+			if isRemote
+			{
+				if !opts.jsonOut
+				{
+					println("")
+					println("Note: --fix is disabled for remote Git URLs because the temporary clone is removed after scanning.")
+				}
+			}
+			else if !opts.jsonOut
+			{
+				_, _ = scan.RunFixes(result, opts)
+			}
+		}
+
+		scan.CleanupTempRepo(tempRepoDir)
+
+		if scan.ShouldFailExit(result.findings, opts.failOn)
+		{
+			exit(2)
+		}
 		ret nil
 	})
+
 	e = args.RunApp(root, argv)
 	if e != nil
 	{
-		eprintln("greet: " + e.str())
+		eprintln("cheery: " + e.str())
 		exit(1)
 	}
 }

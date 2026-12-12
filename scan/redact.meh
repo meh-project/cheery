@@ -1,0 +1,108 @@
+@mod scan
+@inc math
+@inc strings
+
+// redactSecret masks a matched credential so raw secrets never appear in output.
+fn redactSecret(raw:string) string
+{
+	n = len(raw)
+	if n == 0
+	{
+		ret "[REDACTED]"
+	}
+	if n <= 10
+	{
+		ret "[REDACTED]"
+	}
+	prefixLen:int64 = 4
+	suffixLen:int64 = 4
+	if n < 16
+	{
+		prefixLen = 3
+		suffixLen = 2
+	}
+	data = strbytes(raw)
+	head = str(data, 0, prefixLen)
+	tail = str(data, n - suffixLen, suffixLen)
+	ret head + "****" + tail
+}
+
+// redactLine replaces rawMatch with its redacted form and trims the preview.
+fn redactLine(line:string, rawMatch:string) string
+{
+	cleaned = strings.Trim(line)
+	if rawMatch != ""
+	{
+		cleaned = strings.Replace(cleaned, rawMatch, redactSecret(rawMatch))
+	}
+	if len(cleaned) > 120
+	{
+		data = strbytes(cleaned)
+		cleaned = str(data, 0, 117) + "..."
+	}
+	ret cleaned
+}
+
+// shannonEntropy computes the Shannon entropy (bits per byte) of s.
+fn shannonEntropy(s:string) float64
+{
+	data = strbytes(s)
+	n = len(data)
+	if n == 0
+	{
+		ret 0.0
+	}
+	counts = new([]int64)
+	for i = int64(0); i < 256; i += 1
+	{
+		append(counts, 0)
+	}
+	for i = int64(0); i < n; i += 1
+	{
+		idx = int64(data[i])
+		if idx >= 0 and idx < 256
+		{
+			counts[idx] = counts[idx] + 1
+		}
+	}
+	entropy = 0.0
+	total = float64(n)
+	for i = int64(0); i < 256; i += 1
+	{
+		if counts[i] > 0
+		{
+			p = float64(counts[i]) / total
+			entropy = entropy - p * math.Log2(p)
+		}
+	}
+	ret entropy
+}
+
+// isBinaryData inspects up to the first 8 KiB for NUL bytes or control-byte density.
+fn isBinaryData(data:[]byte) bool
+{
+	n = len(data)
+	if n == 0
+	{
+		ret false
+	}
+	limit = n
+	if limit > 8192
+	{
+		limit = 8192
+	}
+	nonText:int64 = 0
+	for i = int64(0); i < limit; i += 1
+	{
+		b = int64(data[i])
+		if b == 0
+		{
+			ret true
+		}
+		if b < 7 or (b > 14 and b < 32)
+		{
+			nonText += 1
+		}
+	}
+	ret (nonText * 100) / limit > 20
+}

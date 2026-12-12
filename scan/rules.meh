@@ -1,0 +1,610 @@
+@mod scan
+@inc regex
+@inc strings
+
+// ContentRule defines a single line-based secret or leak detection rule.
+// hints is an optional list of literal substrings: at least one must appear in
+// the line (matching caseInsensitive) before the POSIX regex is evaluated.
+class ContentRule
+{
+	id:string
+	title:string
+	category:string
+	severity:string
+	confidence:string
+	pattern:string
+	hints:[]string
+	caseInsensitive:bool
+	strictOnly:bool
+	suppressInTests:bool
+	detail:string
+	howToFix:string
+
+	fn init(id:string, title:string, category:string, severity:string, confidence:string, pattern:string, hints:[]string, caseInsensitive:bool, strictOnly:bool, suppressInTests:bool, detail:string, howToFix:string)
+	{
+		self.id = id
+		self.title = title
+		self.category = category
+		self.severity = severity
+		self.confidence = confidence
+		self.pattern = pattern
+		self.hints = hints
+		self.caseInsensitive = caseInsensitive
+		self.strictOnly = strictOnly
+		self.suppressInTests = suppressInTests
+		self.detail = detail
+		self.howToFix = howToFix
+	}
+
+	// matchesHint performs a fast literal pre-check before running regex.
+	fn matchesHint(subject:string) bool
+	{
+		if len(self.hints) == 0
+		{
+			ret true
+		}
+		for h = self.hints
+		{
+			if strings.Contains(subject, h)
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+}
+
+// buildContentRules returns the built-in catalogue of secret and leak rules.
+// Every pattern uses POSIX Extended Regular Expression (ERE) syntax.
+fn buildContentRules() []ContentRule
+{
+	rules = new([]ContentRule)
+
+	// --- Cloud & AI Provider Credentials ---
+	append(rules, new ContentRule(
+		"SEC-AWS-ACCESS-KEY",
+		"AWS Access Key ID",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"(AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}",
+		["AKIA", "ASIA", "AIDA", "AROA", "AIPA", "ANPA", "ANVA"],
+		false,
+		false,
+		false,
+		"Hardcoded AWS access key identifier detected.",
+		"Revoke and rotate this key in AWS IAM immediately, move credentials to environment variables or IAM roles, and purge from Git history with git filter-repo if committed."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-AWS-SECRET-KEY",
+		"AWS Secret Access Key",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"aws_secret_access_key[ \t]*[:=][ \t]*[\"']?[A-Za-z0-9/+=]{40}[\"']?",
+		["aws_secret_access_key"],
+		true,
+		false,
+		false,
+		"Hardcoded AWS secret access key assignment detected.",
+		"Rotate the AWS IAM access key pair immediately, remove the literal from source, and load it from AWS_SECRET_ACCESS_KEY or an IAM role."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-ANTHROPIC-KEY",
+		"Anthropic API Key",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"sk-ant-(api[0-9]{2}-)?[A-Za-z0-9_-]{24,}",
+		["sk-ant-"],
+		false,
+		false,
+		false,
+		"Hardcoded Anthropic API key detected.",
+		"Revoke the key in the Anthropic Console immediately, issue a new key, and read ANTHROPIC_API_KEY from the environment."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-OPENAI-KEY",
+		"OpenAI API Key",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"sk-(proj-|svcacct-|admin-)[A-Za-z0-9_-]{20,}",
+		["sk-proj-", "sk-svcacct-", "sk-admin-"],
+		false,
+		false,
+		false,
+		"Hardcoded OpenAI API key detected.",
+		"Revoke the key in the OpenAI dashboard immediately, create a replacement, and load OPENAI_API_KEY from the environment."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-OPENAI-LEGACY-KEY",
+		"OpenAI Legacy API Key",
+		CatSecret,
+		SevHigh,
+		ConfMedium,
+		"sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}",
+		["T3BlbkFJ"],
+		false,
+		false,
+		false,
+		"Hardcoded legacy OpenAI API key detected.",
+		"Revoke the key in the OpenAI dashboard immediately and load OPENAI_API_KEY from the environment."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-GOOGLE-API-KEY",
+		"Google / Gemini API Key",
+		CatSecret,
+		SevHigh,
+		ConfHigh,
+		"AIza[0-9A-Za-z_-]{35}",
+		["AIza"],
+		false,
+		false,
+		false,
+		"Hardcoded Google Cloud or Gemini API key detected.",
+		"Restrict or regenerate the key in Google Cloud Console (APIs & Services -> Credentials) and inject it via environment variables."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-GITHUB-TOKEN",
+		"GitHub Personal Access or App Token",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}",
+		["ghp_", "gho_", "ghu_", "ghs_", "ghr_"],
+		false,
+		false,
+		false,
+		"Hardcoded GitHub token detected.",
+		"Revoke the token in GitHub Settings -> Developer settings -> Personal access tokens, generate a new one with minimal scopes, and store it in a secret manager or CI secret."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-GITHUB-FINE-PAT",
+		"GitHub Fine-Grained Personal Access Token",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"github_pat_[A-Za-z0-9_]{22,}",
+		["github_pat_"],
+		false,
+		false,
+		false,
+		"Hardcoded GitHub fine-grained personal access token detected.",
+		"Revoke the fine-grained token in GitHub Settings immediately and store credentials outside the repository."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-GITLAB-TOKEN",
+		"GitLab Personal Access Token",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"glpat-[A-Za-z0-9_-]{20,}",
+		["glpat-"],
+		false,
+		false,
+		false,
+		"Hardcoded GitLab personal access token detected.",
+		"Revoke the token in GitLab User Settings -> Access Tokens and load it from a CI/CD variable or environment."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-STRIPE-LIVE-KEY",
+		"Stripe Live API Key",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"(sk|rk)_live_[0-9A-Za-z]{24,}",
+		["sk_live_", "rk_live_"],
+		false,
+		false,
+		false,
+		"Hardcoded Stripe live secret or restricted key detected.",
+		"Roll the API key immediately in the Stripe Dashboard -> Developers -> API keys and load STRIPE_SECRET_KEY from environment variables."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-SLACK-TOKEN",
+		"Slack API Token",
+		CatSecret,
+		SevHigh,
+		ConfHigh,
+		"xox[baprs]-[0-9]{8,}-[0-9A-Za-z-]{10,}",
+		["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
+		false,
+		false,
+		false,
+		"Hardcoded Slack token detected.",
+		"Revoke and regenerate the token in Slack App Management (OAuth & Permissions) and store it in environment variables."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-SLACK-WEBHOOK",
+		"Slack Incoming Webhook URL",
+		CatSecret,
+		SevHigh,
+		ConfHigh,
+		"https://hooks\\.slack\\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+",
+		["hooks.slack.com/services/"],
+		false,
+		false,
+		false,
+		"Hardcoded Slack incoming webhook URL allows anyone to post to the channel.",
+		"Regenerate the webhook URL in Slack and inject it via an environment variable."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-DISCORD-WEBHOOK",
+		"Discord Webhook URL",
+		CatSecret,
+		SevMedium,
+		ConfHigh,
+		"https://(ptb\\.|canary\\.)?discord(app)?\\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+",
+		["/api/webhooks/"],
+		false,
+		false,
+		false,
+		"Hardcoded Discord webhook URL detected.",
+		"Delete and recreate the webhook in Discord channel settings and load the URL from configuration outside Git."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-NPM-TOKEN",
+		"npm Access Token",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"npm_[A-Za-z0-9]{36}",
+		["npm_"],
+		false,
+		false,
+		false,
+		"Hardcoded npm access token detected.",
+		"Revoke the token with `npm token revoke` or on npmjs.com and use NPM_TOKEN in CI secrets."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-PYPI-TOKEN",
+		"PyPI API Token",
+		CatSecret,
+		SevCritical,
+		ConfHigh,
+		"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}",
+		["pypi-AgEIcHlwaS5vcmc"],
+		false,
+		false,
+		false,
+		"Hardcoded PyPI API token detected.",
+		"Delete the token in PyPI Account Settings -> API tokens and switch to Trusted Publishing (OIDC) or CI secrets."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-SENDGRID-KEY",
+		"SendGrid API Key",
+		CatSecret,
+		SevHigh,
+		ConfHigh,
+		"SG\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]{43}",
+		["SG."],
+		false,
+		false,
+		false,
+		"Hardcoded SendGrid API key detected.",
+		"Revoke the key in SendGrid Settings -> API Keys and load SENDGRID_API_KEY from the environment."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-HF-TOKEN",
+		"Hugging Face Access Token",
+		CatSecret,
+		SevHigh,
+		ConfHigh,
+		"hf_[A-Za-z0-9]{34,}",
+		["hf_"],
+		false,
+		false,
+		false,
+		"Hardcoded Hugging Face access token detected.",
+		"Invalidate the token in Hugging Face Settings -> Access Tokens and read HF_TOKEN from the environment."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-JWT-TOKEN",
+		"Hardcoded JSON Web Token (JWT)",
+		CatSecret,
+		SevMedium,
+		ConfMedium,
+		"eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
+		["eyJ"],
+		false,
+		false,
+		true,
+		"Hardcoded JWT bearer token detected in source.",
+		"Remove the token from source, invalidate the session or signing key if live, and obtain tokens dynamically at runtime."
+	))
+
+	append(rules, new ContentRule(
+		"SEC-URI-CREDENTIALS",
+		"Embedded Credentials in URL or Connection String",
+		CatSecret,
+		SevHigh,
+		ConfHigh,
+		"(postgres|postgresql|mysql|mongodb|mongodb\\+srv|redis|amqp|amqps|http|https|ftp)://[^ \t\r\n\"':/@]+:[^ \t\r\n\"':/@]{4,}@[^ \t\r\n\"'/]+",
+		["://"],
+		true,
+		false,
+		true,
+		"Connection string or URL contains an embedded username and password.",
+		"Rotate the database or service password and pass the connection URL via an environment variable (e.g. DATABASE_URL) instead of embedding credentials."
+	))
+
+	// --- Private Keys ---
+	append(rules, new ContentRule(
+		"KEY-PEM-PRIVATE",
+		"Private Key Material (PEM)",
+		CatPrivateKey,
+		SevCritical,
+		ConfHigh,
+		"-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----",
+		["PRIVATE KEY-----"],
+		false,
+		false,
+		true,
+		"PEM-encoded private key block found in repository.",
+		"Remove the private key file or block from the repository, revoke/reissue the key pair and any certificates signed for it, and store private keys in a dedicated secret manager or KMS."
+	))
+
+	// --- Information Leaks & LLM Slip-Ups ---
+	append(rules, new ContentRule(
+		"LEAK-HOME-PATH",
+		"Hardcoded Local Home Directory Path",
+		CatInfoLeak,
+		SevMedium,
+		ConfHigh,
+		"(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\\\Users\\\\[A-Za-z0-9._-]+\\\\)",
+		["/Users/", "/home/", "C:\\Users\\"],
+		false,
+		false,
+		true,
+		"Hardcoded absolute path leaks a local developer username and breaks portability.",
+		"Replace the hardcoded user home path with a relative path, `~`, `$HOME`, or a configurable flag/environment variable."
+	))
+
+	append(rules, new ContentRule(
+		"LEAK-PRIVATE-IP",
+		"Hardcoded Private Network IP Address",
+		CatInfoLeak,
+		SevLow,
+		ConfLow,
+		"(192\\.168\\.[0-9]{1,3}\\.[0-9]{1,3}|10\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]{1,3}\\.[0-9]{1,3})",
+		["192.168.", "10.", "172."],
+		false,
+		true,
+		true,
+		"Hardcoded RFC 1918 private IP address may expose internal network topology.",
+		"Move internal host addresses to configuration or environment variables rather than hardcoding them in source."
+	))
+
+	append(rules, new ContentRule(
+		"LEAK-INTERNAL-HOST",
+		"Internal or Corporate Hostname",
+		CatInfoLeak,
+		SevLow,
+		ConfMedium,
+		"https?://[A-Za-z0-9.-]+\\.(internal|corp|lan|local|home\\.arpa)(:[0-9]+)?",
+		[".internal", ".corp", ".lan", ".local", ".home.arpa"],
+		true,
+		false,
+		true,
+		"URL references an internal or corporate hostname.",
+		"Externalise internal service endpoints via environment variables or runtime configuration."
+	))
+
+	append(rules, new ContentRule(
+		"LEAK-EMAIL",
+		"Hardcoded Email Address",
+		CatInfoLeak,
+		SevInfo,
+		ConfLow,
+		"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+		["@"],
+		false,
+		true,
+		true,
+		"Hardcoded email address found in source.",
+		"Verify whether this email address is intended to be public; otherwise remove it or replace with a generic contact/example address."
+	))
+
+	// --- Insecure LLM Practices ---
+	append(rules, new ContentRule(
+		"PRACTICE-TLS-SKIP",
+		"Disabled TLS Certificate Verification",
+		CatInsecurePractice,
+		SevMedium,
+		ConfHigh,
+		"(InsecureSkipVerify[ \t]*:[ \t]*true|verify[ \t]*=[ \t]*False|NODE_TLS_REJECT_UNAUTHORIZED[ \t]*=[ \t]*[\"']?0|rejectUnauthorized[ \t]*:[ \t]*false)",
+		["InsecureSkipVerify", "verify", "NODE_TLS_REJECT_UNAUTHORIZED", "rejectUnauthorized"],
+		false,
+		false,
+		true,
+		"TLS certificate verification is disabled, exposing traffic and credentials to MITM attacks.",
+		"Re-enable TLS certificate verification and configure the appropriate CA bundle instead of bypassing validation."
+	))
+
+	append(rules, new ContentRule(
+		"PRACTICE-ENV-DUMP",
+		"Logging Entire Process Environment",
+		CatInsecurePractice,
+		SevMedium,
+		ConfMedium,
+		"(console\\.log\\([^)]*process\\.env|print\\([^)]*os\\.environ|fmt\\.Print[A-Za-z]*\\([^)]*os\\.Environ)",
+		["process.env", "os.environ", "os.Environ"],
+		false,
+		false,
+		true,
+		"Dumping the full process environment to logs can leak API keys and secrets.",
+		"Remove environment dumps or log only specific, non-sensitive variable names."
+	))
+
+	ret rules
+}
+
+// SensitiveFileInfo describes a sensitive filename pattern match.
+class SensitiveFileInfo
+{
+	ruleId:string
+	title:string
+	severity:string
+	detail:string
+	howToFix:string
+	gitignorePattern:string
+	isEnvFile:bool
+
+	fn init()
+	{
+		self.ruleId = ""
+		self.title = ""
+		self.severity = SevHigh
+		self.detail = ""
+		self.howToFix = ""
+		self.gitignorePattern = ""
+		self.isEnvFile = false
+	}
+}
+
+// matchSensitiveFilename checks if relPath represents a sensitive file that
+// should not live untracked/unignored or committed in a repository.
+fn matchSensitiveFilename(relPath:string) SensitiveFileInfo, bool
+{
+	norm = normalizePath(relPath)
+	base = filepath.Base(norm)
+	lower = strings.ToLower(base)
+	lowerPath = strings.ToLower(norm)
+
+	// Safe templates are explicitly allowed.
+	if strings.HasSuffix(lower, ".example") or strings.HasSuffix(lower, ".sample") or strings.HasSuffix(lower, ".template") or strings.HasSuffix(lower, ".dist")
+	{
+		ret new SensitiveFileInfo, false
+	}
+
+	// .env files
+	if lower == ".env" or strings.HasPrefix(lower, ".env.")
+	{
+		info = new SensitiveFileInfo
+		info.ruleId = "FILE-ENV"
+		info.title = "Environment Secrets File"
+		info.severity = SevHigh
+		info.detail = "Dotenv file '" + base + "' commonly holds live API keys and database passwords."
+		info.howToFix = "Add '" + base + "' to .gitignore, provide a sanitised .env.example with empty values, and rotate any secrets if this file was ever committed."
+		info.gitignorePattern = base
+		info.isEnvFile = true
+		ret info, true
+	}
+
+	// Private keys and keystores
+	if lower == "id_rsa" or lower == "id_ed25519" or lower == "id_ecdsa" or lower == "id_dsa" or lower == "id_rsa.key"
+	{
+		info = new SensitiveFileInfo
+		info.ruleId = "FILE-SSH-KEY"
+		info.title = "SSH Private Key File"
+		info.severity = SevCritical
+		info.detail = "SSH private key file '" + base + "' found inside the repository tree."
+		info.howToFix = "Remove this key from the repository, revoke it from authorized_keys / Git hosts, generate a new key pair outside the repo, and add '" + base + "' to .gitignore."
+		info.gitignorePattern = base
+		ret info, true
+	}
+
+	if strings.HasSuffix(lower, ".pem") or strings.HasSuffix(lower, ".key") or strings.HasSuffix(lower, ".p12") or strings.HasSuffix(lower, ".pfx") or strings.HasSuffix(lower, ".jks") or strings.HasSuffix(lower, ".keystore")
+	{
+		ext = filepath.Ext(lower)
+		info = new SensitiveFileInfo
+		info.ruleId = "FILE-KEY-MATERIAL"
+		info.title = "Key or Keystore File (" + ext + ")"
+		info.severity = SevHigh
+		info.detail = "Cryptographic key or keystore file '" + base + "' found in the repository."
+		info.howToFix = "Verify whether this file contains private key material; if so, remove it from the repo, rotate the key, and add '*" + ext + "' to .gitignore."
+		info.gitignorePattern = "*" + ext
+		ret info, true
+	}
+
+	// Credential stores, cloud configs, Terraform state, SQLite dumps
+	if lower == ".netrc" or lower == ".npmrc" or lower == ".pypirc" or lower == ".htpasswd" or lower == ".dockercfg" or lower == "kubeconfig" or lower == "credentials.json" or lower == "secrets.json" or lower == "secrets.yml" or lower == "secrets.yaml" or strings.HasSuffix(lowerPath, ".aws/credentials")
+	{
+		info = new SensitiveFileInfo
+		info.ruleId = "FILE-CRED-STORE"
+		info.title = "Credential or Secret Configuration File"
+		info.severity = SevHigh
+		info.detail = "Sensitive credential/configuration file '" + base + "' found in the repository."
+		info.howToFix = "Keep credential files out of version control, add '" + base + "' to .gitignore, and rotate any credentials inside if previously committed."
+		info.gitignorePattern = base
+		ret info, true
+	}
+
+	if strings.HasSuffix(lower, ".tfstate") or strings.HasSuffix(lower, ".tfstate.backup")
+	{
+		info = new SensitiveFileInfo
+		info.ruleId = "FILE-TFSTATE"
+		info.title = "Terraform State File"
+		info.severity = SevHigh
+		info.detail = "Terraform state files often store plaintext secrets and resource passwords."
+		info.howToFix = "Use an encrypted remote backend for Terraform state, add '*.tfstate*' to .gitignore, and remove local state files from Git."
+		info.gitignorePattern = "*.tfstate*"
+		ret info, true
+	}
+
+	if strings.HasSuffix(lower, ".sqlite") or strings.HasSuffix(lower, ".sqlite3")
+	{
+		info = new SensitiveFileInfo
+		info.ruleId = "FILE-SQLITE-DB"
+		info.title = "SQLite Database File"
+		info.severity = SevMedium
+		info.detail = "Database file '" + base + "' may contain user PII, session tokens, or internal records."
+		info.howToFix = "Verify this database contains no sensitive data; exclude runtime databases via .gitignore."
+		info.gitignorePattern = "*" + filepath.Ext(lower)
+		ret info, true
+	}
+
+	ret new SensitiveFileInfo, false
+}
+
+// matchGenericSecretAssignment checks for generic `key = "literal"` assignments of
+// password/token/secret variables where the value is a non-placeholder literal.
+// Returns (matchedSubstring, valueLiteral, varName, found).
+fn matchGenericSecretAssignment(line:string) string, string, string, bool
+{
+	pat = "([A-Za-z0-9_.-]*(api_key|apikey|api_secret|access_token|auth_token|client_secret|secret_key|private_key|password|passwd|db_password|bearer_token)[A-Za-z0-9_.-]*)[ \t]*[:=][ \t]*[\"']([^\"' \t\r\n]{12,})[\"']"
+	sub, e = regex.FindSubmatch(pat, line)
+	if e != nil or len(sub) < 4
+	{
+		// Try case-insensitive via lowered line, then slice original line if index matches.
+		idx, ie = regex.FindSubmatchIndex(pat, strings.ToLower(line))
+		if ie != nil or len(idx) < 8
+		{
+			ret "", "", "", false
+		}
+		data = strbytes(line)
+		full = sliceBytes(data, idx[0], idx[1])
+		varName = sliceBytes(data, idx[2], idx[3])
+		val = sliceBytes(data, idx[6], idx[7])
+		ret full, val, varName, true
+	}
+	ret sub[0], sub[3], sub[1], true
+}
+
+// sliceBytes safely extracts data[start:end] as a string.
+fn sliceBytes(data:[]byte, start:int64, end:int64) string
+{
+	if start < 0 or end <= start or end > len(data)
+	{
+		ret ""
+	}
+	ret str(data, start, end - start)
+}

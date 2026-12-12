@@ -1,0 +1,253 @@
+@mod scan
+@inc json
+@inc os
+@inc strings
+
+// ANSI colour codes used when stdout is a TTY and --no-color is not set.
+fn ansiCode(seq:string) string
+{
+	esc = str([byte(27)], 0, 1)
+	ret esc + seq
+}
+
+fn ansiReset() string { ret ansiCode("[0m") }
+fn ansiBold() string { ret ansiCode("[1m") }
+fn ansiDim() string { ret ansiCode("[2m") }
+fn ansiRed() string { ret ansiCode("[31m") }
+fn ansiYellow() string { ret ansiCode("[33m") }
+fn ansiCyan() string { ret ansiCode("[36m") }
+fn ansiGreen() string { ret ansiCode("[32m") }
+fn ansiMagenta() string { ret ansiCode("[35m") }
+
+fn useColors(opts:ScanOptions) bool
+{
+	if opts.noColor or opts.jsonOut
+	{
+		ret false
+	}
+	ret os.Isatty(os.StdoutFd())
+}
+
+fn colorize(text:string, code:string, enabled:bool) string
+{
+	if !enabled
+	{
+		ret text
+	}
+	ret code + text + ansiReset()
+}
+
+fn severityBadge(sev:string, color:bool) string
+{
+	upper = strings.ToUpper(sev)
+	if sev == SevCritical
+	{
+		ret colorize("[" + upper + "]", ansiBold() + ansiRed(), color)
+	}
+	if sev == SevHigh
+	{
+		ret colorize("[" + upper + "]", ansiRed(), color)
+	}
+	if sev == SevMedium
+	{
+		ret colorize("[" + upper + "]", ansiYellow(), color)
+	}
+	if sev == SevLow
+	{
+		ret colorize("[" + upper + "]", ansiCyan(), color)
+	}
+	ret colorize("[" + upper + "]", ansiDim(), color)
+}
+
+// printReport prints either JSON or human-readable terminal results.
+fn PrintReport(result:ScanResult, opts:ScanOptions, displayRoot:string)
+{
+	if opts.jsonOut
+	{
+		println(buildJsonReport(result, displayRoot))
+		ret
+	}
+	printTerminalReport(result, opts, displayRoot)
+}
+
+// buildJsonReport serialises ScanResult to a structured JSON string.
+// Sensitive raw values (fixTarget) are never included.
+fn buildJsonReport(result:ScanResult, displayRoot:string) string
+{
+	rootObj = json.NewObject()
+	rootObj.Set("target", json.NewString(displayRoot))
+	rootObj.Set("files_scanned", json.NewNumber(float64(result.filesScanned)))
+	rootObj.Set("files_skipped", json.NewNumber(float64(result.filesSkipped)))
+	rootObj.Set("suppressed_count", json.NewNumber(float64(result.suppressedCount)))
+	rootObj.Set("total_findings", json.NewNumber(float64(len(result.findings))))
+
+	counts = countBySeverity(result.findings)
+	summaryObj = json.NewObject()
+	summaryObj.Set("critical", json.NewNumber(float64(counts[0])))
+	summaryObj.Set("high", json.NewNumber(float64(counts[1])))
+	summaryObj.Set("medium", json.NewNumber(float64(counts[2])))
+	summaryObj.Set("low", json.NewNumber(float64(counts[3])))
+	summaryObj.Set("info", json.NewNumber(float64(counts[4])))
+	summaryObj.Set("auto_fixable", json.NewNumber(float64(countFixable(result.findings))))
+	rootObj.Set("summary", summaryObj)
+
+	arr = json.NewArray()
+	for f = result.findings
+	{
+		item = json.NewObject()
+		item.Set("rule_id", json.NewString(f.ruleId))
+		item.Set("title", json.NewString(f.title))
+		item.Set("category", json.NewString(f.category))
+		item.Set("severity", json.NewString(f.severity))
+		item.Set("confidence", json.NewString(f.confidence))
+		item.Set("path", json.NewString(f.path))
+		item.Set("line", json.NewNumber(float64(f.line)))
+		item.Set("match", json.NewString(f.redactedMatch))
+		item.Set("snippet", json.NewString(f.snippet))
+		item.Set("detail", json.NewString(f.detail))
+		item.Set("how_to_fix", json.NewString(f.howToFix))
+		item.Set("auto_fixable", json.NewBool(f.canAutoFix()))
+		if f.canAutoFix()
+		{
+			item.Set("fix_summary", json.NewString(f.fixSummary))
+		}
+		arr.Append(item)
+	}
+	rootObj.Set("findings", arr)
+	ret json.Marshal(rootObj)
+}
+
+fn printTerminalReport(result:ScanResult, opts:ScanOptions, displayRoot:string)
+{
+	color = useColors(opts)
+	println(colorize("cheery scan: " + displayRoot, ansiBold(), color))
+	println("Scanned {} files ({} skipped, {} suppressed)", result.filesScanned, result.filesSkipped, result.suppressedCount)
+
+	if len(result.warnings) > 0
+	{
+		for w = result.warnings
+		{
+			println(colorize("warning: " + w, ansiYellow(), color))
+		}
+	}
+
+	if len(result.findings) == 0
+	{
+		println("")
+		println(colorize("No secrets or information leaks found.", ansiGreen(), color))
+		ret
+	}
+
+	println("")
+	idx:int64 = 1
+	for f = result.findings
+	{
+		loc = f.path
+		if f.line > 0
+		{
+			loc = f.path + ":" + f.line.str()
+		}
+		header = severityBadge(f.severity, color) + " " + colorize(f.ruleId, ansiBold(), color) + "  " + f.title
+		println("{}. {}", idx, header)
+		println("   Location:   {}", colorize(loc, ansiCyan(), color))
+		if f.snippet != ""
+		{
+			println("   Match:      {}", f.snippet)
+		}
+		println("   Why:        {}", f.detail)
+		if f.canAutoFix()
+		{
+			println("   Auto-fix:   {}", colorize(f.fixSummary, ansiGreen(), color))
+		}
+		else
+		{
+			println("   Auto-fix:   {}", colorize("Manual action required", ansiMagenta(), color))
+		}
+		println("   How to fix: {}", f.howToFix)
+		println("")
+		idx += 1
+	}
+
+	counts = countBySeverity(result.findings)
+	fixable = countFixable(result.findings)
+	manual = len(result.findings) - fixable
+
+	println(colorize("Summary", ansiBold(), color))
+	println("  Findings: {} total (critical: {}, high: {}, medium: {}, low: {}, info: {})",
+		len(result.findings), counts[0], counts[1], counts[2], counts[3], counts[4])
+	println("  Fixes:    {} auto-fixable, {} manual", fixable, manual)
+	if fixable > 0 and !opts.fix and !opts.dryRun
+	{
+		println("  Tip:      Re-run with --fix (or --dry-run) to review and apply automatic fixes.")
+	}
+}
+
+// countBySeverity returns [critical, high, medium, low, info].
+fn countBySeverity(findings:[]Finding) []int64
+{
+	counts = new([]int64)
+	for i = int64(0); i < 5; i += 1
+	{
+		append(counts, 0)
+	}
+	for f = findings
+	{
+		if f.severity == SevCritical
+		{
+			counts[0] = counts[0] + 1
+		}
+		else if f.severity == SevHigh
+		{
+			counts[1] = counts[1] + 1
+		}
+		else if f.severity == SevMedium
+		{
+			counts[2] = counts[2] + 1
+		}
+		else if f.severity == SevLow
+		{
+			counts[3] = counts[3] + 1
+		}
+		else
+		{
+			counts[4] = counts[4] + 1
+		}
+	}
+	ret counts
+}
+
+fn countFixable(findings:[]Finding) int64
+{
+	n:int64 = 0
+	for f = findings
+	{
+		if f.canAutoFix()
+		{
+			n += 1
+		}
+	}
+	ret n
+}
+
+// shouldFailExit reports whether any finding meets or exceeds opts.failOn.
+fn ShouldFailExit(findings:[]Finding, failOn:string) bool
+{
+	s = strings.ToLower(strings.Trim(failOn))
+	if s == "none" or s == ""
+	{
+		ret false
+	}
+	threshold = severityRank(s)
+	if threshold == 0
+	{
+		ret false
+	}
+	for f = findings
+	{
+		if severityRank(f.severity) >= threshold
+		{
+			ret true
+		}
+	}
+	ret false
+}

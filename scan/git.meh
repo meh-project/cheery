@@ -1,0 +1,228 @@
+@mod scan
+@inc filepath
+@inc os
+@inc strings
+
+// isGitURL reports whether target looks like a remote Git repository URL or
+// GitHub link rather than a local filesystem path.
+fn IsGitURL(target:string) bool
+{
+	t = strings.Trim(target)
+	if strings.HasPrefix(t, "https://") or strings.HasPrefix(t, "http://")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "git://") or strings.HasPrefix(t, "ssh://")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "git@")
+	{
+		ret true
+	}
+	if strings.HasPrefix(t, "github.com/") or strings.HasPrefix(t, "gitlab.com/") or strings.HasPrefix(t, "bitbucket.org/")
+	{
+		ret true
+	}
+	ret false
+}
+
+// parseGitTarget normalises a GitHub link or plain Git URL into (cloneURL, branch).
+// Supports links like https://github.com/owner/repo/tree/main.
+fn parseGitTarget(target:string) string, string
+{
+	t = strings.Trim(target)
+	if strings.HasPrefix(t, "github.com/") or strings.HasPrefix(t, "gitlab.com/") or strings.HasPrefix(t, "bitbucket.org/")
+	{
+		t = "https://" + t
+	}
+	branch = ""
+	if strings.Contains(t, "/tree/")
+	{
+		parts = strings.Split(t, "/tree/")
+		if len(parts) >= 2
+		{
+			t = parts[0]
+			branchPart = strings.TrimSuffix(parts[1], "/")
+			// Take first segment as branch name if no slashes, or full ref.
+			branch = branchPart
+		}
+	}
+	t = strings.TrimSuffix(t, "/")
+	ret t, branch
+}
+
+// cloneRemoteRepo performs a shallow, non-interactive clone of a public Git repo
+// into a temporary directory under /tmp and returns the local path.
+fn CloneRemoteRepo(target:string) string, error
+{
+	cloneURL, branch = parseGitTarget(target)
+	stamp = clock().str()
+	tmpDir = filepath.Join2("/tmp", "cheery-scan-" + stamp)
+
+	cmd = new([]string)
+	append(cmd, "git")
+	append(cmd, "-c")
+	append(cmd, "credential.helper=")
+	append(cmd, "clone")
+	append(cmd, "--depth")
+	append(cmd, "1")
+	append(cmd, "--single-branch")
+	if branch != ""
+	{
+		append(cmd, "--branch")
+		append(cmd, branch)
+	}
+	append(cmd, cloneURL)
+	append(cmd, tmpDir)
+
+	res, e = os.Run(cmd)
+	if e != nil
+	{
+		ret "", error("failed to run git clone: " + e.str())
+	}
+	if len(res) >= 3 and res[2] != "0"
+	{
+		errText = strings.Trim(res[1])
+		if errText == ""
+		{
+			errText = "git clone exited with status " + res[2]
+		}
+		ret "", error("git clone failed: " + errText)
+	}
+	ret tmpDir, nil
+}
+
+// cleanupTempRepo removes a temporary cloned repository directory.
+fn CleanupTempRepo(tmpDir:string)
+{
+	if tmpDir == "" or !strings.HasPrefix(tmpDir, "/tmp/cheery-scan-")
+	{
+		ret
+	}
+	os.Run(["rm", "-rf", tmpDir])
+}
+
+// isGitRepo reports whether root is inside a Git working tree.
+fn isGitRepo(root:string) bool
+{
+	res, e = os.Run(["git", "-C", root, "rev-parse", "--is-inside-work-tree"])
+	if e != nil or len(res) < 3
+	{
+		ret false
+	}
+	ret res[2] == "0" and strings.Trim(res[0]) == "true"
+}
+
+// scanGitHygiene checks for sensitive files that are tracked, staged, or
+// untracked without a matching .gitignore entry.
+fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:ScanResult)
+{
+	if opts.noGit or !isGitRepo(root)
+	{
+		ret
+	}
+
+	// 1. Check all tracked files (git ls-files).
+	trackedRes, te = os.Run(["git", "-C", root, "ls-files"])
+	if te == nil and len(trackedRes) >= 3 and trackedRes[2] == "0"
+	{
+		for rawPath = strings.Split(trackedRes[0], "\n")
+		{
+			rel = normalizePath(strings.Trim(rawPath))
+			if rel == ""
+			{
+				continue
+			}
+			if ignore.shouldIgnore(rel, false)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+			if !opts.includeTests and isTestVectorPath(rel)
+			{
+				continue
+			}
+			info, ok = matchSensitiveFilename(rel)
+			if !ok
+			{
+				continue
+			}
+			f = new Finding
+			f.ruleId = "GIT-TRACKED-SENSITIVE"
+			f.title = "Sensitive File Tracked in Git: " + info.title
+			f.category = CatGitHygiene
+			f.severity = SevCritical
+			if info.severity == SevMedium
+			{
+				f.severity = SevHigh
+			}
+			f.confidence = ConfHigh
+			f.path = rel
+			f.line = 0
+			f.redactedMatch = rel
+			f.snippet = "git tracked: " + rel
+			f.detail = info.detail + " It is currently tracked by Git."
+			f.howToFix = "Run `git rm --cached " + rel + "` and add `" + info.gitignorePattern + "` to .gitignore. If this file was already pushed or committed to shared history, rotate any secrets inside and rewrite history with `git filter-repo --invert-paths --path " + rel + "`."
+			f.fixKind = FixGitUntrack
+			f.fixSummary = "Untrack '" + rel + "' from Git index (`git rm --cached`) and add '" + info.gitignorePattern + "' to .gitignore"
+			f.fixTarget = info.gitignorePattern
+			f.fixReplacement = rel
+			result.addFinding(f)
+		}
+	}
+
+	// 2. Check untracked, unignored sensitive files (git status --porcelain).
+	statusRes, se = os.Run(["git", "-C", root, "status", "--porcelain"])
+	if se == nil and len(statusRes) >= 3 and statusRes[2] == "0"
+	{
+		for rawLine = strings.Split(statusRes[0], "\n")
+		{
+			if len(rawLine) < 4
+			{
+				continue
+			}
+			data = strbytes(rawLine)
+			code = str(data, 0, 2)
+			rel = normalizePath(strings.Trim(str(data, 3, len(data) - 3)))
+			if rel == ""
+			{
+				continue
+			}
+			if ignore.shouldIgnore(rel, false)
+			{
+				continue
+			}
+			if !opts.includeTests and isTestVectorPath(rel)
+			{
+				continue
+			}
+			// Only flag untracked ("??") files here; tracked ones were handled above.
+			if code != "??"
+			{
+				continue
+			}
+			info, ok = matchSensitiveFilename(rel)
+			if !ok
+			{
+				continue
+			}
+			f = new Finding
+			f.ruleId = "GIT-UNIGNORED-SENSITIVE"
+			f.title = "Sensitive File Missing from .gitignore: " + info.title
+			f.category = CatGitHygiene
+			f.severity = info.severity
+			f.confidence = ConfHigh
+			f.path = rel
+			f.line = 0
+			f.redactedMatch = rel
+			f.snippet = "untracked & unignored: " + rel
+			f.detail = info.detail + " It is not ignored by .gitignore and could easily be staged by `git add .`."
+			f.howToFix = "Add '" + info.gitignorePattern + "' to .gitignore before staging or committing."
+			f.fixKind = FixGitignore
+			f.fixSummary = "Append '" + info.gitignorePattern + "' to .gitignore"
+			f.fixTarget = info.gitignorePattern
+			result.addFinding(f)
+		}
+	}
+}

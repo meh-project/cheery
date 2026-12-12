@@ -1,0 +1,178 @@
+@mod scan
+@inc strings
+
+// Severity levels in descending order of risk.
+const SevCritical:string = "critical"
+const SevHigh:string = "high"
+const SevMedium:string = "medium"
+const SevLow:string = "low"
+const SevInfo:string = "info"
+
+// Finding categories.
+const CatSecret:string = "secret"
+const CatPrivateKey:string = "private-key"
+const CatSensitiveFile:string = "sensitive-file"
+const CatInfoLeak:string = "info-leak"
+const CatGitHygiene:string = "git-hygiene"
+const CatInsecurePractice:string = "insecure-practice"
+const CatHighEntropy:string = "high-entropy"
+
+// Automatic fix kinds.
+const FixNone:string = "none"
+const FixGitignore:string = "gitignore"
+const FixGitUntrack:string = "git-untrack"
+const FixEnvExample:string = "env-example"
+const FixReplaceLine:string = "replace-line"
+
+// Confidence levels.
+const ConfHigh:string = "high"
+const ConfMedium:string = "medium"
+const ConfLow:string = "low"
+
+// severityRank returns a numeric rank for ordering and threshold checks.
+fn severityRank(sev:string) int64
+{
+	s = strings.ToLower(strings.Trim(sev))
+	if s == SevCritical
+	{
+		ret 5
+	}
+	if s == SevHigh
+	{
+		ret 4
+	}
+	if s == SevMedium
+	{
+		ret 3
+	}
+	if s == SevLow
+	{
+		ret 2
+	}
+	if s == SevInfo
+	{
+		ret 1
+	}
+	ret 0
+}
+
+// IsValidSeverity reports whether sev is a recognised severity or "none".
+fn IsValidSeverity(sev:string, allowNone:bool) bool
+{
+	s = strings.ToLower(strings.Trim(sev))
+	if allowNone and s == "none"
+	{
+		ret true
+	}
+	ret severityRank(s) > 0
+}
+
+// Finding represents one detected secret, leak, or hygiene issue.
+// Raw matched values are never stored in printable fields; fixTarget is kept
+// strictly in memory for interactive replacement and never serialised or printed.
+class Finding
+{
+	ruleId:string
+	title:string
+	category:string
+	severity:string
+	confidence:string
+	path:string
+	line:int64
+	redactedMatch:string
+	snippet:string
+	detail:string
+	howToFix:string
+	fixKind:string
+	fixSummary:string
+	fixTarget:string
+	fixReplacement:string
+
+	fn init()
+	{
+		self.ruleId = ""
+		self.title = ""
+		self.category = ""
+		self.severity = SevMedium
+		self.confidence = ConfHigh
+		self.path = ""
+		self.line = 0
+		self.redactedMatch = ""
+		self.snippet = ""
+		self.detail = ""
+		self.howToFix = ""
+		self.fixKind = FixNone
+		self.fixSummary = ""
+		self.fixTarget = ""
+		self.fixReplacement = ""
+	}
+
+	fn canAutoFix() bool
+	{
+		ret self.fixKind != FixNone and self.fixKind != ""
+	}
+}
+
+// ScanOptions controls how cheery walks, filters, reports, and fixes findings.
+class ScanOptions
+{
+	root:string
+	includeTests:bool
+	strict:bool
+	noGit:bool
+	minSeverity:string
+	failOn:string
+	maxFileSize:int64
+	jsonOut:bool
+	noColor:bool
+	fix:bool
+	dryRun:bool
+	yes:bool
+
+	fn init()
+	{
+		self.root = "."
+		self.includeTests = false
+		self.strict = false
+		self.noGit = false
+		self.minSeverity = SevLow
+		self.failOn = SevLow
+		self.maxFileSize = 2097152
+		self.jsonOut = false
+		self.noColor = false
+		self.fix = false
+		self.dryRun = false
+		self.yes = false
+	}
+}
+
+// ScanResult holds all findings and scan statistics for a directory tree.
+class ScanResult
+{
+	root:string
+	filesScanned:int64
+	filesSkipped:int64
+	suppressedCount:int64
+	findings:[]Finding
+	warnings:[]string
+
+	fn init(root:string)
+	{
+		self.root = root
+		self.filesScanned = 0
+		self.filesSkipped = 0
+		self.suppressedCount = 0
+		self.findings = new([]Finding)
+		self.warnings = new([]string)
+	}
+
+	fn addFinding(f:Finding)
+	{
+		append(self.findings, f)
+	}
+
+	fn addWarning(w:string)
+	{
+		append(self.warnings, w)
+	}
+}

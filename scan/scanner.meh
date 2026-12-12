@@ -1,0 +1,517 @@
+@mod scan
+@inc filepath
+@inc os
+@inc regex
+@inc strings
+
+// scanDirectory walks opts.root, runs filename, content, entropy, and Git
+// hygiene checks, and returns all findings meeting opts.minSeverity.
+fn ScanDirectory(opts:ScanOptions) ScanResult, error
+{
+	if !os.Exists(opts.root)
+	{
+		ret new ScanResult(opts.root), error("path does not exist: " + opts.root)
+	}
+
+	result = new ScanResult(opts.root)
+	ignore = loadIgnoreRules(opts.root)
+	contentRules = buildContentRules()
+
+	rootInfo, se = os.Lstat(opts.root)
+	if se != nil
+	{
+		ret result, se
+	}
+
+	if !rootInfo.IsDir()
+	{
+		base = filepath.Base(opts.root)
+		scanSingleFile(opts.root, base, opts, contentRules, result)
+		filterAndSortFindings(result, opts)
+		ret result, nil
+	}
+
+	we = filepath.Walk(opts.root, fn (fullPath:string, info:os.FileInfo, walkErr:error) error
+	{
+		if walkErr != nil
+		{
+			result.addWarning("walk error on " + fullPath + ": " + walkErr.str())
+			ret nil
+		}
+		if info == nil
+		{
+			ret nil
+		}
+		if fullPath == opts.root
+		{
+			ret nil
+		}
+
+		rel, re = filepath.Rel(opts.root, fullPath)
+		if re != nil
+		{
+			rel = fullPath
+		}
+		rel = normalizePath(rel)
+		base = filepath.Base(rel)
+
+		if info.IsDir()
+		{
+			if isDefaultSkipDir(base) or ignore.shouldIgnore(rel, true)
+			{
+				ret filepath.SkipDir()
+			}
+			ret nil
+		}
+
+		// Skip symlinks and non-regular files.
+		if !info.IsRegular()
+		{
+			result.filesSkipped += 1
+			ret nil
+		}
+
+		if ignore.shouldIgnore(rel, false)
+		{
+			result.filesSkipped += 1
+			ret nil
+		}
+
+		// Check sensitive filenames even before size/binary checks.
+		checkSensitiveFile(fullPath, rel, opts, result)
+
+		if isLockOrGeneratedFile(base)
+		{
+			result.filesSkipped += 1
+			ret nil
+		}
+
+		if info.Size > opts.maxFileSize
+		{
+			result.filesSkipped += 1
+			ret nil
+		}
+
+		scanSingleFile(fullPath, rel, opts, contentRules, result)
+		ret nil
+	})
+	if we != nil
+	{
+		ret result, we
+	}
+
+	// Run Git tracked/unignored hygiene checks.
+	scanGitHygiene(opts.root, opts, ignore, result)
+
+	filterAndSortFindings(result, opts)
+	ret result, nil
+}
+
+// checkSensitiveFile emits a finding if rel matches a sensitive filename pattern
+// (such as .env, id_rsa, *.pem, credentials.json).
+fn checkSensitiveFile(fullPath:string, rel:string, opts:ScanOptions, result:ScanResult)
+{
+	if !opts.includeTests and isTestVectorPath(rel)
+	{
+		ret
+	}
+	info, ok = matchSensitiveFilename(rel)
+	if !ok
+	{
+		ret
+	}
+
+	f = new Finding
+	f.ruleId = info.ruleId
+	f.title = info.title
+	f.category = CatSensitiveFile
+	f.severity = info.severity
+	f.confidence = ConfHigh
+	f.path = rel
+	f.line = 0
+	f.redactedMatch = rel
+	f.snippet = "file: " + rel
+	f.detail = info.detail
+	f.howToFix = info.howToFix
+
+	if info.isEnvFile
+	{
+		examplePath = fullPath + ".example"
+		if !os.Exists(examplePath)
+		{
+			f.fixKind = FixEnvExample
+			f.fixSummary = "Create sanitised '" + rel + ".example' (keys only) and add '" + info.gitignorePattern + "' to .gitignore"
+			f.fixTarget = info.gitignorePattern
+			f.fixReplacement = rel
+		}
+		else
+		{
+			f.fixKind = FixGitignore
+			f.fixSummary = "Add '" + info.gitignorePattern + "' to .gitignore"
+			f.fixTarget = info.gitignorePattern
+		}
+	}
+	else
+	{
+		f.fixKind = FixGitignore
+		f.fixSummary = "Add '" + info.gitignorePattern + "' to .gitignore"
+		f.fixTarget = info.gitignorePattern
+	}
+
+	result.addFinding(f)
+}
+
+// scanSingleFile reads and inspects one text file line-by-line.
+fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]ContentRule, result:ScanResult)
+{
+	data, e = os.ReadfileBytes(fullPath)
+	if e != nil
+	{
+		result.filesSkipped += 1
+		ret
+	}
+	if isBinaryData(data)
+	{
+		result.filesSkipped += 1
+		ret
+	}
+
+	result.filesScanned += 1
+	content = str(data, 0, len(data))
+	isTestPath = isTestVectorPath(rel)
+	isWycheproof = isWycheproofContent(content)
+
+	// In non-include-tests mode, Wycheproof / crypto KAT files are rife with
+	// synthetic keys and high-entropy hex/base64 blobs. Skip noisy rules there.
+	suppressNoisy = (!opts.includeTests) and (isTestPath or isWycheproof)
+
+	lines = strings.Split(content, "\n")
+	prevLine = ""
+	for idx = int64(0); idx < len(lines); idx += 1
+	{
+		lineNum = idx + 1
+		line = strings.TrimSuffix(lines[idx], "\r")
+		if strings.Trim(line) == ""
+		{
+			prevLine = line
+			continue
+		}
+
+		// Skip very long minified lines (> 4096 bytes) unless strict.
+		if !opts.strict and len(line) > 4096
+		{
+			prevLine = line
+			continue
+		}
+
+		lowerLine = strings.ToLower(line)
+		lineMatchedSecret = false
+
+		// 1. Run catalogue regex rules.
+		for rule = rules
+		{
+			if rule.strictOnly and !opts.strict
+			{
+				continue
+			}
+			if suppressNoisy and rule.suppressInTests
+			{
+				continue
+			}
+			subject = line
+			if rule.caseInsensitive
+			{
+				subject = lowerLine
+			}
+			if !rule.matchesHint(subject)
+			{
+				continue
+			}
+			if isLineIgnored(line, prevLine, rule.id)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+			bounds, re = regex.FindIndex(rule.pattern, subject)
+			if re != nil or len(bounds) < 2
+			{
+				continue
+			}
+			lineBytes = strbytes(line)
+			rawMatch = sliceBytes(lineBytes, bounds[0], bounds[1])
+			if rawMatch == ""
+			{
+				continue
+			}
+
+			// Filter placeholders and documentation examples.
+			if isPlaceholderValue(rawMatch)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+			if rule.id == "LEAK-PRIVATE-IP" and isDocOrExampleIP(rawMatch)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+			if rule.id == "LEAK-EMAIL" and isExampleEmail(rawMatch)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+			if rule.id == "SEC-URI-CREDENTIALS" and isPlaceholderURI(rawMatch)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+			if isWycheproof and !opts.includeTests and (rule.category == CatPrivateKey or rule.category == CatHighEntropy)
+			{
+				result.suppressedCount += 1
+				continue
+			}
+
+			f = new Finding
+			f.ruleId = rule.id
+			f.title = rule.title
+			f.category = rule.category
+			f.severity = rule.severity
+			f.confidence = rule.confidence
+			f.path = rel
+			f.line = lineNum
+			f.redactedMatch = redactSecret(rawMatch)
+			f.snippet = redactLine(line, rawMatch)
+			f.detail = rule.detail
+			f.howToFix = rule.howToFix
+
+			if rule.id == "LEAK-HOME-PATH"
+			{
+				f.redactedMatch = rawMatch
+				f.snippet = strings.Trim(line)
+				if len(f.snippet) > 120
+				{
+					f.snippet = str(strbytes(f.snippet), 0, 117) + "..."
+				}
+				f.fixKind = FixReplaceLine
+				f.fixSummary = "Replace hardcoded home directory '" + rawMatch + "' with '~/'"
+				f.fixTarget = rawMatch
+				f.fixReplacement = "~/"
+			}
+
+			result.addFinding(f)
+			if rule.category == CatSecret or rule.category == CatPrivateKey
+			{
+				lineMatchedSecret = true
+			}
+		}
+
+		// 2. Generic secret assignment check (when no specific provider key matched).
+		if !lineMatchedSecret and !suppressNoisy and hasSecretKeyword(lowerLine)
+		{
+			if !isLineIgnored(line, prevLine, "SEC-GENERIC-ASSIGN")
+			{
+				_, val, varName, found = matchGenericSecretAssignment(line)
+				if found and !isPlaceholderValue(val) and !looksLikePathOrURL(val)
+				{
+					ent = shannonEntropy(val)
+					if ent >= 3.2 or opts.strict
+					{
+						f = new Finding
+						f.ruleId = "SEC-GENERIC-ASSIGN"
+						f.title = "Hardcoded Secret Assignment (" + varName + ")"
+						f.category = CatSecret
+						f.severity = SevHigh
+						f.confidence = ConfMedium
+						f.path = rel
+						f.line = lineNum
+						f.redactedMatch = redactSecret(val)
+						f.snippet = redactLine(line, val)
+						f.detail = "Variable '" + varName + "' is assigned a hardcoded literal that looks like a secret."
+						f.howToFix = "Remove the hardcoded value, rotate the credential if it is live, and read it from an environment variable or secret store."
+						f.fixKind = FixReplaceLine
+						f.fixSummary = "Replace hardcoded value for '" + varName + "' with '<REDACTED_SET_VIA_ENV>'"
+						f.fixTarget = val
+						f.fixReplacement = "<REDACTED_SET_VIA_ENV>"
+						result.addFinding(f)
+						lineMatchedSecret = true
+					}
+				}
+			}
+		}
+
+		// 3. Context-aware high-entropy literal check.
+		if !lineMatchedSecret and !suppressNoisy
+		{
+			if !isLineIgnored(line, prevLine, "SEC-HIGH-ENTROPY") and hasSecretKeyword(lowerLine)
+			{
+				scanHighEntropyOnLine(line, rel, lineNum, opts, result)
+			}
+		}
+
+		prevLine = line
+	}
+}
+
+// scanHighEntropyOnLine looks for quoted high-entropy tokens on lines that
+// mention secret-related keywords.
+fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOptions, result:ScanResult)
+{
+	matches, e = regex.FindAll("[\"'][A-Za-z0-9+/=_-]{24,128}[\"']", line)
+	if e != nil
+	{
+		ret
+	}
+	threshold = 4.5
+	if opts.strict
+	{
+		threshold = 4.1
+	}
+	for m = matches
+	{
+		if len(m) < 26
+		{
+			continue
+		}
+		mb = strbytes(m)
+		val = str(mb, 1, len(mb) - 2)
+		if isPlaceholderValue(val) or looksLikePathOrURL(val) or looksLikeHashOrUUID(val)
+		{
+			continue
+		}
+		ent = shannonEntropy(val)
+		if ent >= threshold
+		{
+			f = new Finding
+			f.ruleId = "SEC-HIGH-ENTROPY"
+			f.title = "High-Entropy Secret Candidate"
+			f.category = CatHighEntropy
+			f.severity = SevMedium
+			f.confidence = ConfLow
+			f.path = rel
+			f.line = lineNum
+			f.redactedMatch = redactSecret(val)
+			f.snippet = redactLine(line, val)
+			f.detail = "High-entropy string literal found alongside a secret-related identifier."
+			f.howToFix = "Confirm whether this is a real credential. If it is, revoke and move it to an environment variable; if it is a benign constant or test vector, add `// cheery:ignore SEC-HIGH-ENTROPY`."
+			result.addFinding(f)
+			ret
+		}
+	}
+}
+
+// hasSecretKeyword reports whether lowerLine mentions a secret-adjacent keyword.
+fn hasSecretKeyword(lowerLine:string) bool
+{
+	if strings.Contains(lowerLine, "secret") or strings.Contains(lowerLine, "token") or strings.Contains(lowerLine, "apikey") or strings.Contains(lowerLine, "api_key")
+	{
+		ret true
+	}
+	if strings.Contains(lowerLine, "password") or strings.Contains(lowerLine, "passwd") or strings.Contains(lowerLine, "credential") or strings.Contains(lowerLine, "bearer")
+	{
+		ret true
+	}
+	if strings.Contains(lowerLine, "private_key") or strings.Contains(lowerLine, "auth_key") or strings.Contains(lowerLine, "hmac")
+	{
+		ret true
+	}
+	ret false
+}
+
+// looksLikePathOrURL excludes file paths, URLs, and SRI hashes from entropy checks.
+fn looksLikePathOrURL(val:string) bool
+{
+	if strings.HasPrefix(val, "http://") or strings.HasPrefix(val, "https://") or strings.HasPrefix(val, "/")
+	{
+		ret true
+	}
+	if strings.HasPrefix(val, "sha256-") or strings.HasPrefix(val, "sha384-") or strings.HasPrefix(val, "sha512-")
+	{
+		ret true
+	}
+	if strings.Contains(val, "://")
+	{
+		ret true
+	}
+	ret false
+}
+
+// looksLikeHashOrUUID excludes standard UUIDs from generic high-entropy alerts.
+fn looksLikeHashOrUUID(val:string) bool
+{
+	matched, _ = regex.Match("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", val)
+	ret matched
+}
+
+// isExampleEmail excludes RFC 2606 example domains and noreply addresses.
+fn isExampleEmail(email:string) bool
+{
+	lower = strings.ToLower(email)
+	if strings.HasSuffix(lower, "@example.com") or strings.HasSuffix(lower, "@example.org") or strings.HasSuffix(lower, "@example.net")
+	{
+		ret true
+	}
+	if strings.Contains(lower, "noreply") or strings.Contains(lower, "no-reply") or strings.HasSuffix(lower, "@localhost")
+	{
+		ret true
+	}
+	ret false
+}
+
+// isPlaceholderURI checks whether the user:pass portion of a URI is synthetic.
+fn isPlaceholderURI(uri:string) bool
+{
+	lower = strings.ToLower(uri)
+	if strings.Contains(lower, "user:pass@") or strings.Contains(lower, "username:password@") or strings.Contains(lower, "user:password@")
+	{
+		ret true
+	}
+	if strings.Contains(lower, ":changeme@") or strings.Contains(lower, ":example@") or strings.Contains(lower, "localhost") or strings.Contains(lower, "127.0.0.1")
+	{
+		ret true
+	}
+	ret false
+}
+
+// filterAndSortFindings filters by opts.minSeverity and sorts by severity desc,
+// then path asc, then line asc.
+fn filterAndSortFindings(result:ScanResult, opts:ScanOptions)
+{
+	minRank = severityRank(opts.minSeverity)
+	kept = new([]Finding)
+	for f = result.findings
+	{
+		if severityRank(f.severity) >= minRank
+		{
+			append(kept, f)
+		}
+	}
+	// Insertion sort: severity desc, path asc, line asc.
+	n = len(kept)
+	for i = int64(1); i < n; i += 1
+	{
+		key = kept[i]
+		j = i - 1
+		for j >= 0 and findingComesBefore(key, kept[j])
+		{
+			kept[j + 1] = kept[j]
+			j -= 1
+		}
+		kept[j + 1] = key
+	}
+	result.findings = kept
+}
+
+fn findingComesBefore(a:Finding, b:Finding) bool
+{
+	ra = severityRank(a.severity)
+	rb = severityRank(b.severity)
+	if ra != rb
+	{
+		ret ra > rb
+	}
+	if a.path != b.path
+	{
+		ret a.path < b.path
+	}
+	ret a.line < b.line
+}
