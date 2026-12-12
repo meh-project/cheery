@@ -1,4 +1,5 @@
 @mod scan
+@inc vendor/gitmeh/gitmeh
 @inc filepath
 @inc os
 @inc strings
@@ -245,15 +246,50 @@ fn CleanupTempRepo(tmpDir:string)
 	os.Run(["rm", "-rf", tmpDir])
 }
 
+// openGitWorktree opens the enclosing Git working tree for root without
+// shelling out to git. Bare repositories and .git metadata directories return false.
+fn openGitWorktree(root:string) gitmeh.Repository, bool
+{
+	repo, e = gitmeh.Open(root)
+	if e != nil or repo == nil or repo.bare or repo.root == ""
+	{
+		ret nil, false
+	}
+	ret repo, true
+}
+
 // isGitRepo reports whether root is inside a Git working tree.
 fn isGitRepo(root:string) bool
 {
-	res, e = os.Run(["git", "-C", safeGitDir(root), "rev-parse", "--is-inside-work-tree"])
-	if e != nil or len(res) < 3
+	_, ok = openGitWorktree(root)
+	ret ok
+}
+
+// repoRelativePrefix returns the slash-terminated path of root relative to
+// repo.root, or "" when root is the repository root itself.
+fn repoRelativePrefix(repo:gitmeh.Repository, root:string) string
+{
+	if repo == nil or repo.root == ""
 	{
-		ret false
+		ret ""
 	}
-	ret res[2] == "0" and strings.Trim(res[0]) == "true"
+	realRoot, e = os.Realpath(root)
+	if e != nil
+	{
+		ret ""
+	}
+	normRepo = strings.TrimSuffix(normalizePath(repo.root), "/")
+	normRoot = strings.TrimSuffix(normalizePath(realRoot), "/")
+	if normRoot == normRepo
+	{
+		ret ""
+	}
+	prefix = normRepo + "/"
+	if strings.HasPrefix(normRoot, prefix)
+	{
+		ret strings.TrimPrefix(normRoot, prefix) + "/"
+	}
+	ret ""
 }
 
 // unquoteGitPath removes surrounding double quotes Git adds for paths with spaces.
@@ -311,24 +347,54 @@ fn loadGitIgnoredPaths(root:string) map[string]bool, map[string]bool
 // untracked without a matching .gitignore entry.
 fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:ScanResult)
 {
-	if opts.noGit or !isGitRepo(root)
+	if opts.noGit
+	{
+		ret
+	}
+	repo, ok = openGitWorktree(root)
+	if !ok
 	{
 		ret
 	}
 	gitRoot = safeGitDir(root)
+	repoPrefix = repoRelativePrefix(repo, root)
 	coveredPaths = new(map[string]bool)
 
-	// 1. Check all tracked files (git ls-files) with raw UTF-8 paths.
-	trackedRes, te = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "ls-files"])
-	if te == nil and len(trackedRes) >= 3 and trackedRes[2] == "0"
+	// 1. Check all tracked files directly from the Git index via gitmeh.
+	idx, ie = repo.ReadIndex()
+	if ie == nil and idx != nil
 	{
-		for rawPath = strings.Split(trackedRes[0], "\n")
+		seenTracked = new(map[string]bool)
+		for entry = idx.entries
 		{
-			rel = normalizePath(unquoteGitPath(rawPath))
+			if entry.mode == 0o40000
+			{
+				continue
+			}
+			fullRel = normalizePath(entry.name)
+			if fullRel == ""
+			{
+				continue
+			}
+			rel = fullRel
+			if repoPrefix != ""
+			{
+				if !strings.HasPrefix(fullRel, repoPrefix)
+				{
+					continue
+				}
+				rel = strings.TrimPrefix(fullRel, repoPrefix)
+			}
 			if rel == ""
 			{
 				continue
 			}
+			_, alreadySeen = seenTracked[rel]
+			if alreadySeen
+			{
+				continue
+			}
+			seenTracked[rel] = true
 			if ignore.shouldIgnore(rel, false)
 			{
 				result.suppressedCount += 1
@@ -369,14 +435,8 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 	}
 
 	// 2. Check untracked, unignored sensitive files, expanding untracked dirs (-uall)
-	// with raw UTF-8 paths (core.quotepath=false). Strip repo prefix so paths stay
+	// with raw UTF-8 paths (core.quotepath=false). Strip repoPrefix so paths stay
 	// relative to root even when scanning a subdirectory of a Git repo.
-	repoPrefix = ""
-	prefRes, pe = os.Run(["git", "-C", gitRoot, "rev-parse", "--show-prefix"])
-	if pe == nil and len(prefRes) >= 3 and prefRes[2] == "0"
-	{
-		repoPrefix = normalizePath(strings.Trim(prefRes[0]))
-	}
 	statusRes, se = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", "."])
 	if se == nil and len(statusRes) >= 3 and statusRes[2] == "0"
 	{
