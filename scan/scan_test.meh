@@ -429,5 +429,11 @@ fn testDeepAuditFixes(t:test.Tester)
 	}
 	t.expect(foundMinified, "minified >4KB single-line JSON credential detected")
 
+	// Code expressions (function calls, dotted property refs) must not trigger unquoted SEC-GENERIC-ASSIGN.
+	codeExprs = matchGenericSecretAssignments("password = str(strbytes(userInfo), colon + 1, len(userInfo) - colon - 1)")
+	t.equal(len(codeExprs), 0, "function call assigned to password is not flagged")
+	propRefs = matchGenericSecretAssignments("secret_key = self.config.secretKey")
+	t.equal(len(propRefs), 0, "dotted property reference assigned to secret_key is not flagged")
+
 	removeTempTestDir(dir)
 }
