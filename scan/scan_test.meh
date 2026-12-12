@@ -437,3 +437,84 @@ fn testDeepAuditFixes(t:test.Tester)
 
 	removeTempTestDir(dir)
 }
+
+fn testThoroughAuditFixes(t:test.Tester)
+{
+	// 1. UTF-8 safe truncation never splits multi-byte codepoints (so json.Marshal never crashes).
+	longUtf8 = strings.Repeat("åäöéİ—", 30)
+	trunc = truncateUTF8(longUtf8, 117)
+	t.expect(len(trunc) <= 117, "truncateUTF8 respects byte budget")
+	jObj = json.NewObject()
+	jObj.Set("s", json.NewString(trunc))
+	_, jpe = json.Parse(json.Marshal(jObj))
+	t.expect(jpe == nil, "UTF-8 truncated string marshals and parses as valid JSON")
+
+	// 2. Multi-URL credential redaction in multi-line Git stderr.
+	gitErr = "fatal: redirect from https://u1:p1@a.example/r to https://u2:p2@b.example/r failed" // cheery:ignore SEC-URI-CREDENTIALS
+	cleanErr = SanitiseURLForDisplay(gitErr)
+	t.expect(!strings.Contains(cleanErr, "u1:p1") and !strings.Contains(cleanErr, "u2:p2"), "all embedded URL credentials redacted in multi-URL error text")
+
+	// 3. URL '://' earlier on a line cannot spoof a '//' comment for cheery:ignore.
+	t.expect(!hasIgnoreDirective("url = \"https://example.com\"; note = \"cheery:ignore\"", "SEC-AWS-ACCESS-KEY"), "URL scheme // does not spoof comment prefix")
+
+	// 4. Localhost URI with high-entropy password still flagged; trivial dev password suppressed.
+	t.expect(isPlaceholderURI("postgres://postgres:postgres@localhost:5432/dev"), "trivial localhost dev password suppressed") // cheery:ignore SEC-URI-CREDENTIALS
+	t.expect(!isPlaceholderURI("postgres://admin:K9mP2qR7tV4wX8yZ@localhost:5432/prod"), "real high-entropy localhost password not suppressed") // cheery:ignore SEC-URI-CREDENTIALS
+
+	// 5. Co-located secrets on one line: all detected AND cross-redacted in every snippet.
+	dir = makeTempTestDir("thorough")
+	fakeAws = "AKIA" + "9K7M2P4Q8R1S3T5V"
+	fakeGh = "ghp_" + "9Z8y7X6w5V4u3T2s1R0q9P8o7N6m5L4k3J2h"
+	fakePass = "X9#mK2$pL7@qR4!v"
+	colocated = "{\"aws\":\"" + fakeAws + "\",\"gh\":\"" + fakeGh + "\",\"db_password\":\"" + fakePass + "\"}\n"
+	os.Writefile(filepath.Join2(dir, "colocated.json"), colocated)
+
+	// REST API routes, URL /home/ paths, and unquoted high-entropy code calls must not false-positive.
+	cleanCode = "route = \"/users/profile\"\n"
+	cleanCode = cleanCode + "url = \"https://site.org/home/about\"\n"
+	cleanCode = cleanCode + "path = \"/var/www/home/index.html\"\n"
+	cleanCode = cleanCode + "token = computeHmacSha256Digest(payload)\n"
+	os.Writefile(filepath.Join2(dir, "clean_routes.go"), cleanCode)
+
+	opts = new ScanOptions
+	opts.root = dir
+	opts.noGit = true
+	res, e = ScanDirectory(opts)
+	t.expect(e == nil, "thorough scan succeeded")
+	t.equal(len(res.findings), 3, "all 3 co-located secrets detected and 0 false positives on routes/code")
+	for f = res.findings
+	{
+		t.expect(!strings.Contains(f.snippet, fakeAws), "snippet does not leak co-located AWS key")
+		t.expect(!strings.Contains(f.snippet, fakeGh), "snippet does not leak co-located GitHub token")
+		t.expect(!strings.Contains(f.snippet, fakePass), "snippet does not leak co-located DB password")
+	}
+
+	// JSON output includes warnings array.
+	res.addWarning("sample warning")
+	parsed, pe = json.Parse(buildJsonReport(res, dir))
+	t.expect(pe == nil and parsed.Get("warnings").IsArray() and parsed.Get("warnings").Len() == 1, "JSON report includes warnings array")
+
+	// 6. Subdirectory scan inside a Git repo strips repoPrefix cleanly and does not overwrite existing .env.example.
+	gitDir = makeTempTestDir("subdir-git")
+	os.Run(["git", "-C", gitDir, "init", "-q"])
+	subDir = filepath.Join2(gitDir, "service")
+	os.Run(["mkdir", "-p", subDir])
+	os.Writefile(filepath.Join2(subDir, ".env"), "API_KEY=K9mP2qR7tV4wX8yZ1nB5cD\n")
+	os.Writefile(filepath.Join2(subDir, ".env.example"), "# custom existing template\n")
+
+	subOpts = new ScanOptions
+	subOpts.root = subDir
+	subRes, se = ScanDirectory(subOpts)
+	t.expect(se == nil, "subdir git scan succeeded")
+	t.expect(hasRule(subRes.findings, "GIT-UNIGNORED-SENSITIVE"), "subdir .env detected by Git hygiene")
+	t.expect(!hasRule(subRes.findings, "FILE-ENV"), "subdir .env deduplicated cleanly after stripping repoPrefix")
+
+	// createSanitisedEnvExample must not clobber existing .env.example.
+	ce = createSanitisedEnvExample(subDir, ".env")
+	t.expect(ce == nil, "createSanitisedEnvExample returns nil when .env.example exists")
+	exAfter, _ = os.Readfile(filepath.Join2(subDir, ".env.example"))
+	t.equalStr(exAfter, "# custom existing template\n", "existing .env.example preserved untouched")
+
+	removeTempTestDir(gitDir)
+	removeTempTestDir(dir)
+}

@@ -2,14 +2,55 @@
 @inc math
 @inc strings
 
+// truncateUTF8 safely truncates s to at most maxBytes without splitting a
+// multi-byte UTF-8 codepoint (preventing invalid UTF-8 in JSON output).
+fn truncateUTF8(s:string, maxBytes:int64) string
+{
+	data = strbytes(s)
+	n = len(data)
+	if n <= maxBytes
+	{
+		ret s
+	}
+	if maxBytes <= 0
+	{
+		ret ""
+	}
+	end = maxBytes
+	// Back up past any UTF-8 continuation bytes (10xxxxxx = 0x80..0xBF).
+	for end > 0 and (int64(data[end]) & 0xC0) == 0x80
+	{
+		end -= 1
+	}
+	ret str(data, 0, end)
+}
+
+// tailUTF8 safely extracts the last suffixBytes of s without splitting a
+// multi-byte UTF-8 codepoint.
+fn tailUTF8(s:string, suffixBytes:int64) string
+{
+	data = strbytes(s)
+	n = len(data)
+	if suffixBytes <= 0
+	{
+		ret ""
+	}
+	if suffixBytes >= n
+	{
+		ret s
+	}
+	start = n - suffixBytes
+	for start < n and (int64(data[start]) & 0xC0) == 0x80
+	{
+		start += 1
+	}
+	ret str(data, start, n - start)
+}
+
 // redactSecret masks a matched credential so raw secrets never appear in output.
 fn redactSecret(raw:string) string
 {
 	n = len(raw)
-	if n == 0
-	{
-		ret "[REDACTED]"
-	}
 	if n <= 10
 	{
 		ret "[REDACTED]"
@@ -21,13 +62,13 @@ fn redactSecret(raw:string) string
 		prefixLen = 3
 		suffixLen = 2
 	}
-	data = strbytes(raw)
-	head = str(data, 0, prefixLen)
-	tail = str(data, n - suffixLen, suffixLen)
+	head = truncateUTF8(raw, prefixLen)
+	tail = tailUTF8(raw, suffixLen)
 	ret head + "****" + tail
 }
 
-// redactLine replaces rawMatch with its redacted form and trims the preview.
+// redactLine replaces rawMatch with its redacted form and trims the preview
+// using UTF-8-safe truncation.
 fn redactLine(line:string, rawMatch:string) string
 {
 	cleaned = strings.Trim(line)
@@ -37,8 +78,26 @@ fn redactLine(line:string, rawMatch:string) string
 	}
 	if len(cleaned) > 120
 	{
-		data = strbytes(cleaned)
-		cleaned = str(data, 0, 117) + "..."
+		cleaned = truncateUTF8(cleaned, 117) + "..."
+	}
+	ret cleaned
+}
+
+// redactLineMulti replaces every raw secret in secrets on line so no co-located
+// secret on the same line leaks in another finding's snippet.
+fn redactLineMulti(line:string, secrets:[]string) string
+{
+	cleaned = strings.Trim(line)
+	for raw = secrets
+	{
+		if raw != "" and strings.Contains(cleaned, raw)
+		{
+			cleaned = strings.Replace(cleaned, raw, redactSecret(raw))
+		}
+	}
+	if len(cleaned) > 120
+	{
+		cleaned = truncateUTF8(cleaned, 117) + "..."
 	}
 	ret cleaned
 }

@@ -42,6 +42,7 @@ fn RunFixes(result:ScanResult, opts:ScanOptions) int64, int64
 		println(colorize("Applying available fixes", ansiBold(), color))
 	}
 
+	idx:int64 = 0
 	for f = fixable
 	{
 		loc = f.path
@@ -57,6 +58,7 @@ fn RunFixes(result:ScanResult, opts:ScanOptions) int64, int64
 		{
 			println("  [dry-run] Would apply fix.")
 			skipped += 1
+			idx += 1
 			continue
 		}
 
@@ -67,11 +69,13 @@ fn RunFixes(result:ScanResult, opts:ScanOptions) int64, int64
 			if ie != nil
 			{
 				skipped += 1
+				idx += 1
 				continue
 			}
 			lower = strings.ToLower(strings.Trim(ans))
 			if lower == "q" or lower == "quit"
 			{
+				skipped += len(fixable) - idx
 				println("Stopped applying fixes.")
 				break
 			}
@@ -89,6 +93,7 @@ fn RunFixes(result:ScanResult, opts:ScanOptions) int64, int64
 		if !proceed
 		{
 			skipped += 1
+			idx += 1
 			continue
 		}
 
@@ -104,6 +109,7 @@ fn RunFixes(result:ScanResult, opts:ScanOptions) int64, int64
 			f.fixed = true
 			applied += 1
 		}
+		idx += 1
 	}
 
 	println("")
@@ -208,6 +214,10 @@ fn createSanitisedEnvExample(root:string, relPath:string) error
 {
 	srcPath = filepath.Join2(root, relPath)
 	dstPath = srcPath + ".example"
+	if os.Exists(dstPath)
+	{
+		ret nil
+	}
 	content, e = os.Readfile(srcPath)
 	if e != nil
 	{

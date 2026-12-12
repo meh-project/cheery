@@ -25,6 +25,11 @@ fn useColors(opts:ScanOptions) bool
 	{
 		ret false
 	}
+	noColorEnv, noColorSet = os.Getenv("NO_COLOR")
+	if noColorSet and noColorEnv != ""
+	{
+		ret false
+	}
 	ret os.Isatty(os.StdoutFd())
 }
 
@@ -114,6 +119,12 @@ fn buildJsonReport(result:ScanResult, displayRoot:string) string
 		arr.Append(item)
 	}
 	rootObj.Set("findings", arr)
+	warnArr = json.NewArray()
+	for w = result.warnings
+	{
+		warnArr.Append(json.NewString(w))
+	}
+	rootObj.Set("warnings", warnArr)
 	ret json.Marshal(rootObj)
 }
 

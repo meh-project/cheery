@@ -226,7 +226,8 @@ fn hasIgnoreDirective(text:string, ruleId:string) bool
 		ret false
 	}
 	// Require cheery:ignore to appear inside a comment prefix.
-	before = parts[0]
+	// Strip '://' first so URLs earlier on the line cannot spoof a '//' comment.
+	before = strings.Replace(parts[0], "://", "")
 	if !strings.Contains(before, "//") and !strings.Contains(before, "#") and !strings.Contains(before, "/*") and !strings.Contains(before, "--") and !strings.Contains(before, "<!--")
 	{
 		ret false

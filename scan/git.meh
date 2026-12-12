@@ -27,8 +27,9 @@ fn IsGitURL(target:string) bool
 	ret false
 }
 
-// SanitiseURLForDisplay redacts any embedded userinfo (user:pass@) from a URL
-// before printing it to terminal or JSON output.
+// SanitiseURLForDisplay redacts any embedded userinfo (user:pass@) from all
+// URLs appearing in target (including multi-line Git stderr messages) before
+// printing to terminal or JSON output.
 fn SanitiseURLForDisplay(target:string) string
 {
 	t = strings.Trim(target)
@@ -41,23 +42,41 @@ fn SanitiseURLForDisplay(target:string) string
 	{
 		ret t
 	}
-	scheme = parts[0]
-	rest = parts[1]
-	// Only inspect the authority segment before the first '/'.
-	slashParts = strings.Split(rest, "/")
-	authority = slashParts[0]
-	if !strings.Contains(authority, "@")
+	out = parts[0]
+	for i = int64(1); i < len(parts); i += 1
 	{
-		ret t
+		seg = parts[i]
+		// Only inspect the authority before the first '/', whitespace, quote, or newline.
+		authEnd = findAuthorityEnd(seg)
+		segBytes = strbytes(seg)
+		authority = sliceBytes(segBytes, 0, authEnd)
+		rest = sliceBytes(segBytes, authEnd, len(segBytes))
+		if strings.Contains(authority, "@")
+		{
+			atParts = strings.Split(authority, "@")
+			host = atParts[len(atParts) - 1]
+			out = out + "://****@" + host + rest
+		}
+		else
+		{
+			out = out + "://" + seg
+		}
 	}
-	atParts = strings.Split(authority, "@")
-	host = atParts[len(atParts) - 1]
-	rebuilt = scheme + "://****@" + host
-	for i = int64(1); i < len(slashParts); i += 1
+	ret out
+}
+
+fn findAuthorityEnd(seg:string) int64
+{
+	data = strbytes(seg)
+	for i = int64(0); i < len(data); i += 1
 	{
-		rebuilt = rebuilt + "/" + slashParts[i]
+		b = data[i]
+		if b == 47 or b == 32 or b == 9 or b == 10 or b == 13 or b == 34 or b == 39 or b == 63 or b == 35
+		{
+			ret i
+		}
 	}
-	ret rebuilt
+	ret len(data)
 }
 
 // parseGitTarget normalises a GitHub link or plain Git URL into (cloneURL, branch).
@@ -311,8 +330,15 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 	}
 
 	// 2. Check untracked, unignored sensitive files, expanding untracked dirs (-uall)
-	// with raw UTF-8 paths (core.quotepath=false).
-	statusRes, se = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"])
+	// with raw UTF-8 paths (core.quotepath=false). Strip repo prefix so paths stay
+	// relative to root even when scanning a subdirectory of a Git repo.
+	repoPrefix = ""
+	prefRes, pe = os.Run(["git", "-C", gitRoot, "rev-parse", "--show-prefix"])
+	if pe == nil and len(prefRes) >= 3 and prefRes[2] == "0"
+	{
+		repoPrefix = normalizePath(strings.Trim(prefRes[0]))
+	}
+	statusRes, se = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", "."])
 	if se == nil and len(statusRes) >= 3 and statusRes[2] == "0"
 	{
 		for rawLine = strings.Split(statusRes[0], "\n")
@@ -324,6 +350,10 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 			data = strbytes(rawLine)
 			code = str(data, 0, 2)
 			rel = normalizePath(unquoteGitPath(str(data, 3, len(data) - 3)))
+			if repoPrefix != "" and strings.HasPrefix(rel, repoPrefix)
+			{
+				rel = strings.TrimPrefix(rel, repoPrefix)
+			}
 			if rel == ""
 			{
 				continue

@@ -209,7 +209,8 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 		isLongLine = len(line) > 4096
 
 		lowerLine = toLowerASCII(line)
-		lineMatchedSecret = false
+		lineRawSecrets = new([]string)
+		lineFindings = new([]Finding)
 
 		// 1. Run catalogue regex rules.
 		for rule = rules
@@ -260,6 +261,12 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 				}
 				rawMatch = sliceBytes(lineBytes, bounds[0], bounds[1])
 				if rawMatch == ""
+				{
+					continue
+				}
+				// For LEAK-HOME-PATH, skip matches embedded inside URLs or longer paths
+				// (e.g. https://example.com/home/about or /var/www/home/index.html).
+				if rule.id == "LEAK-HOME-PATH" and bounds[0] > 0 and isPathJoinChar(lineBytes[bounds[0] - 1])
 				{
 					continue
 				}
@@ -317,7 +324,7 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 					f.snippet = strings.Trim(line)
 					if len(f.snippet) > 120
 					{
-						f.snippet = str(strbytes(f.snippet), 0, 117) + "..."
+						f.snippet = truncateUTF8(f.snippet, 117) + "..."
 					}
 					if isShellScriptPath(rel)
 					{
@@ -334,18 +341,22 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 						}
 					}
 				}
-
-				result.addFinding(f)
-				if rule.category == CatSecret or rule.category == CatPrivateKey
+				else if rule.category == CatSecret or rule.category == CatPrivateKey or rule.category == CatInsecurePractice
 				{
-					lineMatchedSecret = true
+					append(lineRawSecrets, rawMatch)
+					if secretPart != "" and secretPart != rawMatch
+					{
+						append(lineRawSecrets, secretPart)
+					}
 				}
+
+				append(lineFindings, f)
 			}
 		}
 
 		// 2. Generic secret assignment check (active in normal test files too;
 		// suppressed only in explicit Wycheproof/KAT crypto vector suites).
-		if !lineMatchedSecret and !suppressCrypto and !isLongLine and hasSecretKeyword(lowerLine)
+		if !suppressCrypto and !isLongLine and hasSecretKeyword(lowerLine)
 		{
 			if !isLineIgnored(line, prevLine, "SEC-GENERIC-ASSIGN")
 			{
@@ -354,6 +365,10 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 				{
 					val = a.value
 					varName = a.varName
+					if alreadyCoveredBySecrets(val, lineRawSecrets)
+					{
+						continue
+					}
 					if isPlaceholderValue(val) or looksLikePathOrURL(val)
 					{
 						result.suppressedCount += 1
@@ -378,29 +393,69 @@ fn scanSingleFile(fullPath:string, rel:string, opts:ScanOptions, rules:[]Content
 						f.fixSummary = "Replace hardcoded value for '" + varName + "' with '<REDACTED_SET_VIA_ENV>'"
 						f.fixTarget = val
 						f.fixReplacement = "<REDACTED_SET_VIA_ENV>"
-						result.addFinding(f)
-						lineMatchedSecret = true
+						append(lineRawSecrets, val)
+						append(lineFindings, f)
 					}
 				}
 			}
 		}
 
 		// 3. Context-aware high-entropy literal check.
-		if !lineMatchedSecret and !suppressTestHeuristics and !isLongLine
+		if len(lineRawSecrets) == 0 and !suppressTestHeuristics and !isLongLine
 		{
 			if !isLineIgnored(line, prevLine, "SEC-HIGH-ENTROPY") and hasSecretKeyword(lowerLine)
 			{
-				scanHighEntropyOnLine(line, rel, lineNum, opts, result)
+				entFinding, entRaw = scanHighEntropyOnLine(line, rel, lineNum, opts)
+				if entFinding != nil
+				{
+					append(lineRawSecrets, entRaw)
+					append(lineFindings, entFinding)
+				}
 			}
+		}
+
+		// Cross-redact all secrets discovered on this line from every finding's
+		// snippet so co-located secrets never leak in another finding's preview.
+		for f = lineFindings
+		{
+			if len(lineRawSecrets) > 0
+			{
+				f.snippet = redactLineMulti(line, lineRawSecrets)
+			}
+			result.addFinding(f)
 		}
 
 		prevLine = line
 	}
 }
 
+// isPathJoinChar reports whether b is an identifier/hostname character that
+// indicates /home/ or /Users/ is embedded inside a URL or longer path.
+fn isPathJoinChar(b:byte) bool
+{
+	isUpper = b >= 65 and b <= 90
+	isLower = b >= 97 and b <= 122
+	isDigit = b >= 48 and b <= 57
+	ret isUpper or isLower or isDigit or b == 46 or b == 95 or b == 45
+}
+
+// alreadyCoveredBySecrets reports whether val is already contained in a secret
+// matched by an earlier higher-specificity rule on the same line.
+fn alreadyCoveredBySecrets(val:string, secrets:[]string) bool
+{
+	for s = secrets
+	{
+		if s == val or strings.Contains(s, val) or strings.Contains(val, s)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
 // scanHighEntropyOnLine looks for quoted or unquoted (.env) high-entropy tokens
 // on lines that mention secret-related keywords.
-fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOptions, result:ScanResult)
+fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOptions) Finding, string
 {
 	threshold = 4.5
 	if opts.strict
@@ -422,7 +477,7 @@ fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOption
 		}
 	}
 
-	// Also inspect unquoted KEY=value lines (e.g. .env files).
+	// Also inspect unquoted KEY=value lines (e.g. .env files), excluding code expressions.
 	if len(candidates) == 0 and strings.Contains(line, "=")
 	{
 		eqIdx = indexOfByte(line, byte(61))
@@ -431,7 +486,8 @@ fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOption
 			data = strbytes(line)
 			rhs = strings.Trim(sliceBytes(data, eqIdx + 1, len(data)))
 			rhs = strings.Split(rhs, " ")[0]
-			if len(rhs) >= 24 and len(rhs) <= 128 and !strings.Contains(rhs, "\"") and !strings.Contains(rhs, "'")
+			isCodeExpr = strings.Contains(rhs, "(") or strings.Contains(rhs, ")") or strings.Contains(rhs, ",") or strings.Contains(rhs, ";") or strings.Contains(rhs, "{") or strings.Contains(rhs, "}")
+			if len(rhs) >= 24 and len(rhs) <= 128 and !isCodeExpr and !strings.Contains(rhs, "\"") and !strings.Contains(rhs, "'") and !looksLikeCodeIdentifierRef(rhs)
 			{
 				append(candidates, rhs)
 			}
@@ -459,10 +515,10 @@ fn scanHighEntropyOnLine(line:string, rel:string, lineNum:int64, opts:ScanOption
 			f.snippet = redactLine(line, val)
 			f.detail = "High-entropy string literal found alongside a secret-related identifier."
 			f.howToFix = "Confirm whether this is a real credential. If it is, revoke and move it to an environment variable; if it is a benign constant or test vector, add `// cheery:ignore SEC-HIGH-ENTROPY`."
-			result.addFinding(f)
-			ret
+			ret f, val
 		}
 	}
+	ret nil, ""
 }
 
 // hasSecretKeyword reports whether lowerLine mentions a secret-adjacent keyword.
@@ -524,16 +580,26 @@ fn isExampleEmail(email:string) bool
 }
 
 // isPlaceholderURI checks whether the user:pass portion of a URI is synthetic.
+// For localhost / 127.0.0.1, only trivial local-dev passwords are suppressed so
+// real high-entropy credentials on local tunnels are still flagged.
 fn isPlaceholderURI(uri:string) bool
 {
-	lower = strings.ToLower(uri)
+	lower = toLowerASCII(uri)
 	if strings.Contains(lower, "user:pass@") or strings.Contains(lower, "username:password@") or strings.Contains(lower, "user:password@")
 	{
 		ret true
 	}
-	if strings.Contains(lower, ":changeme@") or strings.Contains(lower, ":example@") or strings.Contains(lower, "localhost") or strings.Contains(lower, "127.0.0.1")
+	if strings.Contains(lower, ":changeme@") or strings.Contains(lower, ":example@")
 	{
 		ret true
+	}
+	if strings.Contains(lower, "@localhost") or strings.Contains(lower, "@127.0.0.1")
+	{
+		pass = toLowerASCII(extractSecretToken("SEC-URI-CREDENTIALS", uri))
+		if pass == "pass" or pass == "password" or pass == "postgres" or pass == "root" or pass == "admin" or pass == "secret" or pass == "dev" or pass == "local" or pass == "test" or pass == "1234" or pass == "123456"
+		{
+			ret true
+		}
 	}
 	ret false
 }
