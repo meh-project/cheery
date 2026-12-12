@@ -211,6 +211,19 @@ fn testAutoFixes(t:test.Tester)
 	lsRes, _ = os.Run(["git", "-C", dir, "ls-files"])
 	t.expect(!strings.Contains(lsRes[0], ".env"), ".env untracked from Git index")
 
+	// Re-scanning after adding .env to .gitignore and untracking it must yield 0 findings.
+	postOpts = new ScanOptions
+	postOpts.root = dir
+	postRes, pe = ScanDirectory(postOpts)
+	t.expect(pe == nil, "post-fix scan succeeded")
+	t.equal(len(postRes.findings), 0, "gitignored .env is no longer flagged after fixing")
+
+	// If .env is force-tracked again despite being in .gitignore, it MUST still be flagged.
+	os.Run(["git", "-C", dir, "add", "-f", ".env"])
+	trackedRes, te = ScanDirectory(postOpts)
+	t.expect(te == nil, "force-tracked scan succeeded")
+	t.expect(hasRule(trackedRes.findings, "GIT-TRACKED-SENSITIVE"), "tracked .env still flagged even when listed in .gitignore")
+
 	removeTempTestDir(dir)
 }
 

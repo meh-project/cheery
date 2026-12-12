@@ -268,6 +268,45 @@ fn unquoteGitPath(p:string) string
 	ret s
 }
 
+// loadGitIgnoredPaths queries Git for untracked ignored files and directories
+// under root so the walker respects .gitignore (including nested .gitignore and
+// .git/info/exclude) while still scanning tracked files that match .gitignore.
+fn loadGitIgnoredPaths(root:string) map[string]bool, map[string]bool
+{
+	ignoredFiles = new(map[string]bool)
+	ignoredDirs = new(map[string]bool)
+	if !isGitRepo(root)
+	{
+		ret ignoredFiles, ignoredDirs
+	}
+	res, e = os.Run(["git", "-C", safeGitDir(root), "-c", "core.quotepath=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"])
+	if e != nil or len(res) < 3 or res[2] != "0"
+	{
+		ret ignoredFiles, ignoredDirs
+	}
+	for rawPath = strings.Split(res[0], "\n")
+	{
+		p = normalizePath(unquoteGitPath(rawPath))
+		if p == ""
+		{
+			continue
+		}
+		if strings.HasSuffix(p, "/")
+		{
+			dir = strings.TrimSuffix(p, "/")
+			if dir != ""
+			{
+				ignoredDirs[dir] = true
+			}
+		}
+		else
+		{
+			ignoredFiles[p] = true
+		}
+	}
+	ret ignoredFiles, ignoredDirs
+}
+
 // scanGitHygiene checks for sensitive files that are tracked, staged, or
 // untracked without a matching .gitignore entry.
 fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:ScanResult)
