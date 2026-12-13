@@ -6,6 +6,6 @@ fn targets()
 	b = p.Binary("cheery")
 	b.Source("main.meh")
 	p.Document("README.md")
-	p.Document("vendor/gitmeh/LICENSE")
+	p.Document("gitmeh/LICENSE")
 	mehk.AddProject(p)
 }

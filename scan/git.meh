@@ -1,5 +1,5 @@
 @mod scan
-@inc vendor/gitmeh/gitmeh
+@inc gitmeh
 @inc filepath
 @inc os
 @inc strings
