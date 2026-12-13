@@ -1,4 +1,4 @@
-@mod gitmeh
+@mod git
 
 fn deltaSize(r:byteReader, at:int64) int64, int64
 {

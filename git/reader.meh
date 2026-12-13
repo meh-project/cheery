@@ -1,4 +1,4 @@
-@mod gitmeh
+@mod git
 @inc os
 @inc io
 @inc strings
@@ -7,7 +7,7 @@ const MaxObjectBytes:int64 = 67108864
 const maxMetadataBytes:int64 = 67108864
 const maxDeltaDepth:int64 = 128
 
-fn metadataError(message:string) error { ret error("gitmeh: " + message) }
+fn metadataError(message:string) error { ret error("git: " + message) }
 
 fn metadataExists(path:string) bool, error
 {

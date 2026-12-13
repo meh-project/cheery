@@ -1,4 +1,4 @@
-@mod gitmeh
+@mod git
 @inc crypto
 
 // SHA-1 is needed only for Git's legacy object/checksum format. Keep it local

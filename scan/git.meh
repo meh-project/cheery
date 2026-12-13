@@ -1,5 +1,5 @@
 @mod scan
-@inc gitmeh
+@inc git
 @inc filepath
 @inc os
 @inc strings
@@ -248,9 +248,9 @@ fn CleanupTempRepo(tmpDir:string)
 
 // openGitWorktree opens the enclosing Git working tree for root without
 // shelling out to git. Bare repositories and .git metadata directories return false.
-fn openGitWorktree(root:string) gitmeh.Repository, bool
+fn openGitWorktree(root:string) git.Repository, bool
 {
-	repo, e = gitmeh.Open(root)
+	repo, e = git.Open(root)
 	if e != nil or repo == nil or repo.bare or repo.root == ""
 	{
 		ret nil, false
@@ -267,7 +267,7 @@ fn isGitRepo(root:string) bool
 
 // repoRelativePrefix returns the slash-terminated path of root relative to
 // repo.root, or "" when root is the repository root itself.
-fn repoRelativePrefix(repo:gitmeh.Repository, root:string) string
+fn repoRelativePrefix(repo:git.Repository, root:string) string
 {
 	if repo == nil or repo.root == ""
 	{

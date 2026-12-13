@@ -1,4 +1,4 @@
-@mod gitmeh
+@mod git
 @inc strings
 
 fn versionDigit(value:byte) bool { ret value >= 48 and value <= 57 }
