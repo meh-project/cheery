@@ -1,0 +1,56 @@
+@mod ssh
+@inc crypto
+@inc keyfile
+@inc test
+
+fn testMPIntAndNegotiation(t:test.Tester)
+{
+	// Zero mpint
+	z = new([]byte)
+	appendMPInt(z, [0, 0, 0])
+	t.expect(len(z) == 4 and z[3] == 0, "zero mpint has length 0")
+
+	// High bit set -> prepends 0x00
+	hi = new([]byte)
+	appendMPInt(hi, [0x80, 0x01])
+	t.expect(len(hi) == 7 and hi[3] == 3 and hi[4] == 0 and hi[5] == 0x80 and hi[6] == 1, "mpint prepends zero when MSB set")
+
+	// Leading zeros stripped
+	strip = new([]byte)
+	appendMPInt(strip, [0x00, 0x00, 0x7f])
+	t.expect(len(strip) == 5 and strip[3] == 1 and strip[4] == 0x7f, "mpint strips leading zeroes")
+
+	// Algorithm negotiation
+	t.equalStr(negotiateAlg("curve25519-sha256,ecdh", "diffie-hellman,curve25519-sha256"), "curve25519-sha256", "negotiates first matching kex")
+	t.equalStr(negotiateAlg("aes256-gcm@openssh.com,aes128-gcm@openssh.com", "aes128-gcm@openssh.com"), "aes128-gcm@openssh.com", "negotiates fallback cipher")
+	t.equalStr(negotiateAlg("a,b", "c,d"), "", "returns empty when no match")
+}
+
+fn testGCMCipherAndKeyDerivation(t:test.Tester)
+{
+	iv = bytes(12)
+	iv[11] = 0xfe
+	key = bytes(32)
+	c = new gcmCipher(key, iv)
+
+	n1 = c.nextNonce()
+	n2 = c.nextNonce()
+	n3 = c.nextNonce()
+	t.expect(n1[11] == 0xfe and n2[11] == 0xff and n3[11] == 0x00 and n3[10] == 0x01, "GCM invocation counter increments big-endian with carry")
+
+	aad:[]byte = [0, 0, 0, 16]
+	plain = strbytes("0123456789abcdef")
+	sealed = crypto.AESGCMSeal(key, n1, aad, plain)
+	opened, oe = crypto.AESGCMOpen(key, n1, aad, sealed)
+	t.expect(oe == nil and str(opened, 0, len(opened)) == "0123456789abcdef", "AES-256-GCM seal/open round-trip")
+
+	// Key derivation produces requested length deterministically
+	k32 = deriveSSHKey(bytes(32), bytes(32), bytes(32), byte(67), 32)
+	k48 = deriveSSHKey(bytes(32), bytes(32), bytes(32), byte(67), 48)
+	t.expect(len(k32) == 32 and len(k48) == 48, "deriveSSHKey produces exact requested byte length")
+	t.expect(crypto.ConstantTimeEqual(k32, k48[0:32]), "deriveSSHKey prefix matches when extending")
+
+	// KEXINIT packet structure
+	initPkt, ke = buildKexInit()
+	t.expect(ke == nil and len(initPkt) > 50 and initPkt[0] == sshMsgKexInit, "buildKexInit produces valid KEXINIT packet")
+}
