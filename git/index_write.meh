@@ -1,0 +1,306 @@
+@mod git
+@inc os
+@inc sort
+
+// appendBE32 appends a 32-bit unsigned integer in big-endian order.
+fn appendBE32(out:[]byte, value:int64)
+{
+	append(out, byte((value >> 24) & 0xff))
+	append(out, byte((value >> 16) & 0xff))
+	append(out, byte((value >> 8) & 0xff))
+	append(out, byte(value & 0xff))
+}
+
+// appendBE16 appends a 16-bit unsigned integer in big-endian order.
+fn appendBE16(out:[]byte, value:int64)
+{
+	append(out, byte((value >> 8) & 0xff))
+	append(out, byte(value & 0xff))
+}
+
+// hexNibble decodes a lowercase or uppercase ASCII hex digit.
+fn hexNibble(b:byte) int64, bool
+{
+	if b >= 48 and b <= 57
+	{
+		ret int64(b - 48), true
+	}
+	if b >= 97 and b <= 102
+	{
+		ret int64(b - 87), true
+	}
+	if b >= 65 and b <= 70
+	{
+		ret int64(b - 55), true
+	}
+	ret 0, false
+}
+
+// decodeHexID decodes a lowercase/uppercase hex object ID into raw bytes.
+fn decodeHexID(id:string, hashBytes:int64) []byte, error
+{
+	if len(id) != hashBytes * 2
+	{
+		ret nil, metadataError("invalid object ID length")
+	}
+	raw = strbytes(id)
+	out = bytes(hashBytes)
+	for i = 0; i < hashBytes; i += 1
+	{
+		hi, ok1 = hexNibble(raw[i * 2])
+		lo, ok2 = hexNibble(raw[i * 2 + 1])
+		if !ok1 or !ok2
+		{
+			ret nil, metadataError("invalid hex object ID")
+		}
+		out[i] = byte((hi << 4) | lo)
+	}
+	ret out, nil
+}
+
+// EncodeIndex serialises index into a checksummed Git v2 or v3 index image.
+// Entries are sorted in canonical (path, stage) order before encoding.
+fn EncodeIndex(index:Index, hashBytes:int64) []byte, error
+{
+	if hashBytes != 20 and hashBytes != 32
+	{
+		ret nil, metadataError("invalid index hash width")
+	}
+	if index == nil
+	{
+		ret nil, metadataError("nil index")
+	}
+	if len(index.entries) > maxIndexEntries
+	{
+		ret nil, metadataError("index entry count exceeds limit")
+	}
+
+	sorted = new([]IndexEntry)
+	version:int64 = 2
+	for entry = index.entries
+	{
+		if entry == nil or entry.mode == 0o40000
+		{
+			continue
+		}
+		if entry.skipWorktree or entry.intentToAdd
+		{
+			version = 3
+		}
+		append(sorted, entry)
+	}
+	sort.TimSort(sorted, indexLess)
+
+	out = new([]byte)
+	// Header: "DIRC" + version + entry count
+	appendBE32(out, 0x44495243)
+	appendBE32(out, version)
+	appendBE32(out, len(sorted))
+
+	for entry = sorted
+	{
+		if !validIndexPath(entry.name)
+		{
+			ret nil, metadataError("invalid index entry path: " + entry.name)
+		}
+		if entry.mode != 0o100644 and entry.mode != 0o100755 and entry.mode != 0o120000 and entry.mode != 0o160000
+		{
+			ret nil, metadataError("unsupported index entry mode")
+		}
+		if entry.stage < 0 or entry.stage > 3
+		{
+			ret nil, metadataError("invalid index entry stage")
+		}
+		oid, e = decodeHexID(entry.id, hashBytes)
+		if e != nil
+		{
+			ret nil, e
+		}
+
+		start = len(out)
+		appendBE32(out, entry.ctimeSeconds)
+		appendBE32(out, entry.ctimeNanoseconds)
+		appendBE32(out, entry.mtimeSeconds)
+		appendBE32(out, entry.mtimeNanoseconds)
+		appendBE32(out, entry.device)
+		appendBE32(out, entry.inode)
+		appendBE32(out, entry.mode)
+		appendBE32(out, entry.uid)
+		appendBE32(out, entry.gid)
+		appendBE32(out, entry.size)
+		for b = oid
+		{
+			append(out, b)
+		}
+
+		nameBytes = strbytes(entry.name)
+		nameLen = len(nameBytes)
+		if nameLen > 4095
+		{
+			nameLen = 4095
+		}
+		flags = nameLen | ((entry.stage & 3) << 12)
+		if entry.assumeValid
+		{
+			flags = flags | 0x8000
+		}
+		extended = entry.skipWorktree or entry.intentToAdd
+		if extended
+		{
+			flags = flags | 0x4000
+		}
+		appendBE16(out, flags)
+		if extended
+		{
+			extFlags:int64 = 0
+			if entry.skipWorktree
+			{
+				extFlags = extFlags | 0x4000
+			}
+			if entry.intentToAdd
+			{
+				extFlags = extFlags | 0x2000
+			}
+			appendBE16(out, extFlags)
+		}
+		for b = nameBytes
+		{
+			append(out, b)
+		}
+		// NUL terminator plus 8-byte alignment padding.
+		append(out, byte(0))
+		for (len(out) - start) % 8 != 0
+		{
+			append(out, byte(0))
+		}
+	}
+
+	checksum = digest(out, hashBytes)
+	for b = checksum
+	{
+		append(out, b)
+	}
+	ret out, nil
+}
+
+// writeAllToFile writes all bytes of data to file.
+fn writeAllToFile(file:os.File, data:[]byte) error
+{
+	at:int64 = 0
+	for at < len(data)
+	{
+		n, e = file.write(data[at:len(data)])
+		if e != nil
+		{
+			ret e
+		}
+		if n <= 0 or n > len(data) - at
+		{
+			ret metadataError("short index write")
+		}
+		at += n
+	}
+	ret nil
+}
+
+extend class Repository
+{
+	// WriteIndex atomically writes index to <gitDir>/index using <gitDir>/index.lock.
+	fn WriteIndex(index:Index) error
+	{
+		if self.bare
+		{
+			ret metadataError("index requires a worktree")
+		}
+		data, e = EncodeIndex(index, self.hashBytes)
+		if e != nil
+		{
+			ret e
+		}
+		lockPath = os.PathJoin(self.gitDir, "index.lock")
+		indexPath = os.PathJoin(self.gitDir, "index")
+
+		tmpFile, tmpPath, te = os.CreateTemp(self.gitDir, "index.tmp-*", 0o644)
+		if te != nil
+		{
+			ret te
+		}
+		we = writeAllToFile(tmpFile, data)
+		ce = tmpFile.close()
+		if we != nil
+		{
+			_ = os.Remove(tmpPath)
+			ret we
+		}
+		if ce != nil
+		{
+			_ = os.Remove(tmpPath)
+			ret ce
+		}
+		// Acquire index.lock atomically via hard link.
+		le = os.Link(tmpPath, lockPath)
+		_ = os.Remove(tmpPath)
+		if le != nil
+		{
+			ret metadataError("could not acquire index.lock: " + le.str())
+		}
+		re = os.Rename(lockPath, indexPath)
+		if re != nil
+		{
+			_ = os.Remove(lockPath)
+			ret re
+		}
+		ret nil
+	}
+
+	// RemoveFromIndex removes all index entries matching paths (like
+	// `git rm --cached`) without touching files in the working tree.
+	// Returns the number of entries removed.
+	fn RemoveFromIndex(paths:[]string) int64, error
+	{
+		if self.bare
+		{
+			ret 0, metadataError("index requires a worktree")
+		}
+		targets = new(map[string]bool)
+		for p = paths
+		{
+			clean = cleanSubpath(p)
+			if clean != ""
+			{
+				targets[clean] = true
+			}
+		}
+		if len(targets) == 0
+		{
+			ret 0, nil
+		}
+		idx, ie = self.ReadIndex()
+		if ie != nil
+		{
+			ret 0, ie
+		}
+		updated = new Index
+		removed:int64 = 0
+		for entry = idx.entries
+		{
+			_, hit = targets[entry.name]
+			if hit
+			{
+				removed += 1
+				continue
+			}
+			append(updated.entries, entry)
+		}
+		if removed == 0
+		{
+			ret 0, nil
+		}
+		we = self.WriteIndex(updated)
+		if we != nil
+		{
+			ret 0, we
+		}
+		ret removed, nil
+	}
+}
