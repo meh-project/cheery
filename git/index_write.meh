@@ -308,7 +308,8 @@ fn commitIndexLock(lockFd:int64, lockPath:string, indexPath:string, data:[]byte)
 
 extend class Repository
 {
-	// indexFilePath returns GIT_INDEX_FILE when set, otherwise <gitDir>/index.
+	// indexFilePath returns GIT_INDEX_FILE when set (resolved relative to the
+	// process CWD as Git does), otherwise <gitDir>/index.
 	fn indexFilePath() string
 	{
 		envPath, ok = os.Getenv("GIT_INDEX_FILE")
@@ -318,7 +319,12 @@ extend class Repository
 			{
 				ret envPath
 			}
-			ret relativePath(self.root, envPath)
+			cwd, ce = os.Cwd()
+			if ce == nil and cwd != ""
+			{
+				ret os.PathJoin(cwd, envPath)
+			}
+			ret envPath
 		}
 		ret os.PathJoin(self.gitDir, "index")
 	}
