@@ -147,14 +147,16 @@ fn applySingleFix(root:string, f:Finding) error
 		{
 			ret ge
 		}
-		res, e = os.Run(["git", "-C", safeGitDir(root), "rm", "--cached", "--", f.fixReplacement])
-		if e != nil
+		repo, ok = openGitWorktree(root)
+		if !ok
 		{
-			ret error("git rm --cached failed: " + e.str())
+			ret error("not inside a Git working tree")
 		}
-		if len(res) >= 3 and res[2] != "0"
+		targetPath = repoRelativePrefix(repo, root) + f.fixReplacement
+		_, re = repo.RemoveFromIndex([targetPath])
+		if re != nil
 		{
-			ret error("git rm --cached failed: " + strings.Trim(res[1]))
+			ret error("failed to remove from Git index: " + re.str())
 		}
 		ret nil
 	}

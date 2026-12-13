@@ -130,17 +130,6 @@ fn isSafeGitBranch(branch:string) bool
 	ret true
 }
 
-// safeGitDir prefixes paths beginning with '-' with './' so git -C never
-// interprets a directory name as a command option.
-fn safeGitDir(root:string) string
-{
-	if strings.HasPrefix(root, "-")
-	{
-		ret "./" + root
-	}
-	ret root
-}
-
 // isAllowedCloneURL enforces a strict scheme allowlist for git clone targets,
 // blocking exotic Git transport helpers (e.g. ext::, file://, fd::).
 fn isAllowedCloneURL(u:string) bool
@@ -194,44 +183,15 @@ fn CloneRemoteRepo(target:string) string, error
 		ret "", error("unexpected temporary directory path")
 	}
 
-	cmd = new([]string)
-	append(cmd, "git")
-	append(cmd, "-c")
-	append(cmd, "credential.helper=")
-	append(cmd, "-c")
-	append(cmd, "core.hooksPath=/dev/null")
-	append(cmd, "-c")
-	append(cmd, "core.fsmonitor=false")
-	append(cmd, "-c")
-	append(cmd, "protocol.file.allow=never")
-	append(cmd, "clone")
-	append(cmd, "--depth")
-	append(cmd, "1")
-	append(cmd, "--single-branch")
-	if branch != ""
-	{
-		append(cmd, "--branch")
-		append(cmd, branch)
-	}
-	append(cmd, "--")
-	append(cmd, cloneURL)
-	append(cmd, tmpDir)
+	cloneOpts = new git.CloneOptions
+	cloneOpts.branch = branch
+	cloneOpts.depth = 1
 
-	res, e = os.Run(cmd)
-	if e != nil
+	_, ce = git.Clone(cloneURL, tmpDir, cloneOpts)
+	if ce != nil
 	{
 		CleanupTempRepo(tmpDir)
-		ret "", error("failed to run git clone: " + e.str())
-	}
-	if len(res) >= 3 and res[2] != "0"
-	{
-		CleanupTempRepo(tmpDir)
-		errText = strings.Trim(res[1])
-		if errText == ""
-		{
-			errText = "git clone exited with status " + res[2]
-		}
-		ret "", error("git clone failed: " + SanitiseURLForDisplay(errText))
+		ret "", error("git clone failed: " + SanitiseURLForDisplay(ce.str()))
 	}
 	ret tmpDir, nil
 }
@@ -292,59 +252,46 @@ fn repoRelativePrefix(repo:git.Repository, root:string) string
 	ret ""
 }
 
-// unquoteGitPath removes surrounding double quotes Git adds for paths with spaces.
-fn unquoteGitPath(p:string) string
-{
-	s = strings.Trim(p)
-	if len(s) >= 2 and strings.HasPrefix(s, "\"") and strings.HasSuffix(s, "\"")
-	{
-		data = strbytes(s)
-		ret str(data, 1, len(data) - 2)
-	}
-	ret s
-}
-
-// loadGitIgnoredPaths queries Git for untracked ignored files and directories
-// under root so the walker respects .gitignore (including nested .gitignore and
-// .git/info/exclude) while still scanning tracked files that match .gitignore.
+// loadGitIgnoredPaths inspects the enclosing Git repository via the native
+// git module for untracked ignored files and directories under root so the
+// walker respects .gitignore (including nested .gitignore and .git/info/exclude)
+// while still scanning tracked files that match .gitignore.
 fn loadGitIgnoredPaths(root:string) map[string]bool, map[string]bool
 {
 	ignoredFiles = new(map[string]bool)
 	ignoredDirs = new(map[string]bool)
-	if !isGitRepo(root)
+	repo, ok = openGitWorktree(root)
+	if !ok
 	{
 		ret ignoredFiles, ignoredDirs
 	}
-	res, e = os.Run(["git", "-C", safeGitDir(root), "-c", "core.quotepath=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"])
-	if e != nil or len(res) < 3 or res[2] != "0"
+	subpath = strings.TrimSuffix(repoRelativePrefix(repo, root), "/")
+	status, e = repo.WalkWorktreeStatus(subpath)
+	if e != nil or status == nil
 	{
 		ret ignoredFiles, ignoredDirs
 	}
-	for rawPath = strings.Split(res[0], "\n")
+	for d = status.ignoredDirs
 	{
-		p = normalizePath(unquoteGitPath(rawPath))
-		if p == ""
+		norm = normalizePath(d)
+		if norm != ""
 		{
-			continue
+			ignoredDirs[norm] = true
 		}
-		if strings.HasSuffix(p, "/")
+	}
+	for f = status.ignoredFiles
+	{
+		norm = normalizePath(f)
+		if norm != ""
 		{
-			dir = strings.TrimSuffix(p, "/")
-			if dir != ""
-			{
-				ignoredDirs[dir] = true
-			}
-		}
-		else
-		{
-			ignoredFiles[p] = true
+			ignoredFiles[norm] = true
 		}
 	}
 	ret ignoredFiles, ignoredDirs
 }
 
 // scanGitHygiene checks for sensitive files that are tracked, staged, or
-// untracked without a matching .gitignore entry.
+// untracked without a matching .gitignore entry using the native git module.
 fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:ScanResult)
 {
 	if opts.noGit
@@ -356,153 +303,108 @@ fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:Scan
 	{
 		ret
 	}
-	gitRoot = safeGitDir(root)
-	repoPrefix = repoRelativePrefix(repo, root)
+	subpath = strings.TrimSuffix(repoRelativePrefix(repo, root), "/")
+	status, se = repo.WalkWorktreeStatus(subpath)
+	if se != nil or status == nil
+	{
+		ret
+	}
 	coveredPaths = new(map[string]bool)
 
-	// 1. Check all tracked files directly from the Git index via gitmeh.
-	idx, ie = repo.ReadIndex()
-	if ie == nil and idx != nil
+	// 1. Check all tracked files from the Git index.
+	for rawPath = status.trackedFiles
 	{
-		seenTracked = new(map[string]bool)
-		for entry = idx.entries
+		rel = normalizePath(rawPath)
+		if rel == ""
 		{
-			if entry.mode == 0o40000
-			{
-				continue
-			}
-			fullRel = normalizePath(entry.name)
-			if fullRel == ""
-			{
-				continue
-			}
-			rel = fullRel
-			if repoPrefix != ""
-			{
-				if !strings.HasPrefix(fullRel, repoPrefix)
-				{
-					continue
-				}
-				rel = strings.TrimPrefix(fullRel, repoPrefix)
-			}
-			if rel == ""
-			{
-				continue
-			}
-			_, alreadySeen = seenTracked[rel]
-			if alreadySeen
-			{
-				continue
-			}
-			seenTracked[rel] = true
-			if ignore.shouldIgnore(rel, false)
-			{
-				result.suppressedCount += 1
-				continue
-			}
-			if !opts.includeTests and isCryptoTestVectorPath(rel)
-			{
-				continue
-			}
-			info, ok = matchSensitiveFilename(rel)
-			if !ok
-			{
-				continue
-			}
-			f = new Finding
-			f.ruleId = "GIT-TRACKED-SENSITIVE"
-			f.title = "Sensitive File Tracked in Git: " + info.title
-			f.category = CatGitHygiene
-			f.severity = SevCritical
-			if info.severity == SevMedium
-			{
-				f.severity = SevHigh
-			}
-			f.confidence = ConfHigh
-			f.path = rel
-			f.line = 0
-			f.redactedMatch = rel
-			f.snippet = "git tracked: " + rel
-			f.detail = info.detail + " It is currently tracked by Git."
-			f.howToFix = "Run `git rm --cached " + rel + "` and add `" + info.gitignorePattern + "` to .gitignore. If this file was already pushed or committed to shared history, rotate any secrets inside and rewrite history with `git filter-repo --invert-paths --path " + rel + "`."
-			f.fixKind = FixGitUntrack
-			f.fixSummary = "Untrack '" + rel + "' from Git index (`git rm --cached`) and add '" + info.gitignorePattern + "' to .gitignore"
-			f.fixTarget = info.gitignorePattern
-			f.fixReplacement = rel
-			result.addFinding(f)
-			coveredPaths[rel] = true
+			continue
 		}
+		if ignore.shouldIgnore(rel, false)
+		{
+			result.suppressedCount += 1
+			continue
+		}
+		if !opts.includeTests and isCryptoTestVectorPath(rel)
+		{
+			continue
+		}
+		info, mok = matchSensitiveFilename(rel)
+		if !mok
+		{
+			continue
+		}
+		f = new Finding
+		f.ruleId = "GIT-TRACKED-SENSITIVE"
+		f.title = "Sensitive File Tracked in Git: " + info.title
+		f.category = CatGitHygiene
+		f.severity = SevCritical
+		if info.severity == SevMedium
+		{
+			f.severity = SevHigh
+		}
+		f.confidence = ConfHigh
+		f.path = rel
+		f.line = 0
+		f.redactedMatch = rel
+		f.snippet = "git tracked: " + rel
+		f.detail = info.detail + " It is currently tracked by Git."
+		f.howToFix = "Run `git rm --cached " + rel + "` and add `" + info.gitignorePattern + "` to .gitignore. If this file was already pushed or committed to shared history, rotate any secrets inside and rewrite history with `git filter-repo --invert-paths --path " + rel + "`."
+		f.fixKind = FixGitUntrack
+		f.fixSummary = "Untrack '" + rel + "' from Git index (`git rm --cached`) and add '" + info.gitignorePattern + "' to .gitignore"
+		f.fixTarget = info.gitignorePattern
+		f.fixReplacement = rel
+		result.addFinding(f)
+		coveredPaths[rel] = true
 	}
 
-	// 2. Check untracked, unignored sensitive files, expanding untracked dirs (-uall)
-	// with raw UTF-8 paths (core.quotepath=false). Strip repoPrefix so paths stay
-	// relative to root even when scanning a subdirectory of a Git repo.
-	statusRes, se = os.Run(["git", "-C", gitRoot, "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "--", "."])
-	if se == nil and len(statusRes) >= 3 and statusRes[2] == "0"
+	// 2. Check untracked, unignored sensitive files.
+	for rawPath = status.untrackedFiles
 	{
-		for rawLine = strings.Split(statusRes[0], "\n")
+		rel = normalizePath(rawPath)
+		if rel == ""
 		{
-			if len(rawLine) < 4
-			{
-				continue
-			}
-			data = strbytes(rawLine)
-			code = str(data, 0, 2)
-			rel = normalizePath(unquoteGitPath(str(data, 3, len(data) - 3)))
-			if repoPrefix != "" and strings.HasPrefix(rel, repoPrefix)
-			{
-				rel = strings.TrimPrefix(rel, repoPrefix)
-			}
-			if rel == ""
-			{
-				continue
-			}
-			if ignore.shouldIgnore(rel, false)
-			{
-				continue
-			}
-			if !opts.includeTests and isCryptoTestVectorPath(rel)
-			{
-				continue
-			}
-			// Only flag untracked ("??") files here; tracked ones were handled above.
-			if code != "??"
-			{
-				continue
-			}
-			info, ok = matchSensitiveFilename(rel)
-			if !ok
-			{
-				continue
-			}
-			f = new Finding
-			f.ruleId = "GIT-UNIGNORED-SENSITIVE"
-			f.title = "Sensitive File Missing from .gitignore: " + info.title
-			f.category = CatGitHygiene
-			f.severity = info.severity
-			f.confidence = ConfHigh
-			f.path = rel
-			f.line = 0
-			f.redactedMatch = rel
-			f.snippet = "untracked & unignored: " + rel
-			f.detail = info.detail + " It is not ignored by .gitignore and could easily be staged by `git add .`."
-			f.howToFix = "Add '" + info.gitignorePattern + "' to .gitignore before staging or committing."
-			if info.isEnvFile and !os.Exists(filepath.Join2(root, rel + ".example"))
-			{
-				f.fixKind = FixEnvExample
-				f.fixSummary = "Create sanitised '" + rel + ".example' (keys only) and add '" + info.gitignorePattern + "' to .gitignore"
-				f.fixTarget = info.gitignorePattern
-				f.fixReplacement = rel
-			}
-			else
-			{
-				f.fixKind = FixGitignore
-				f.fixSummary = "Append '" + info.gitignorePattern + "' to .gitignore"
-				f.fixTarget = info.gitignorePattern
-			}
-			result.addFinding(f)
-			coveredPaths[rel] = true
+			continue
 		}
+		if ignore.shouldIgnore(rel, false)
+		{
+			continue
+		}
+		if !opts.includeTests and isCryptoTestVectorPath(rel)
+		{
+			continue
+		}
+		info, mok = matchSensitiveFilename(rel)
+		if !mok
+		{
+			continue
+		}
+		f = new Finding
+		f.ruleId = "GIT-UNIGNORED-SENSITIVE"
+		f.title = "Sensitive File Missing from .gitignore: " + info.title
+		f.category = CatGitHygiene
+		f.severity = info.severity
+		f.confidence = ConfHigh
+		f.path = rel
+		f.line = 0
+		f.redactedMatch = rel
+		f.snippet = "untracked & unignored: " + rel
+		f.detail = info.detail + " It is not ignored by .gitignore and could easily be staged by `git add .`."
+		f.howToFix = "Add '" + info.gitignorePattern + "' to .gitignore before staging or committing."
+		if info.isEnvFile and !os.Exists(filepath.Join2(root, rel + ".example"))
+		{
+			f.fixKind = FixEnvExample
+			f.fixSummary = "Create sanitised '" + rel + ".example' (keys only) and add '" + info.gitignorePattern + "' to .gitignore"
+			f.fixTarget = info.gitignorePattern
+			f.fixReplacement = rel
+		}
+		else
+		{
+			f.fixKind = FixGitignore
+			f.fixSummary = "Append '" + info.gitignorePattern + "' to .gitignore"
+			f.fixTarget = info.gitignorePattern
+		}
+		result.addFinding(f)
+		coveredPaths[rel] = true
 	}
 
 	// Deduplicate: drop generic CatSensitiveFile findings when a more specific

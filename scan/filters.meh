@@ -693,6 +693,12 @@ fn isBenignSSHTarget(rawMatch:string) bool
 	{
 		ret true
 	}
+	// OpenSSH / libssh protocol algorithm identifiers (e.g. aes256-gcm@openssh.com,
+	// curve25519-sha256@libssh.org) are not SSH user@host targets.
+	if strings.Contains(lower, "@openssh.com") or strings.Contains(lower, "@libssh.org")
+	{
+		ret true
+	}
 	// Check user@host form.
 	if strings.Contains(lower, "@")
 	{

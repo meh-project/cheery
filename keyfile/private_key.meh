@@ -70,7 +70,7 @@ class PrivateKey
 // indicating that ssh-agent should be used.
 fn ParseOpenSSHPrivateKey(pemText:string) PrivateKey, error
 {
-	beginMarker = "-----BEGIN OPENSSH PRIVATE KEY-----"
+	beginMarker = "-----BEGIN OPENSSH PRIVATE KEY-----" // cheery:ignore KEY-PEM-PRIVATE
 	endMarker = "-----END OPENSSH PRIVATE KEY-----"
 	startIdx = strings.IndexOf(pemText, beginMarker)
 	if startIdx < 0
