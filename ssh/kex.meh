@@ -231,9 +231,9 @@ fn performKex(tr:Transport, host:string, port:int64, cfg:ClientConfig) keyfile.P
 	{
 		ret nil, hke
 	}
-	if !hostKey.Verify(exchangeHash, sigBlob)
+	if !hostKey.VerifyWithAlgorithm(hostKeyAlg, exchangeHash, sigBlob)
 	{
-		ret nil, error("ssh: server host key signature verification failed")
+		ret nil, error("ssh: server host key signature verification failed for negotiated algorithm " + hostKeyAlg)
 	}
 
 	if !cfg.insecureIgnoreHostKey

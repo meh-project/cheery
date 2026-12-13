@@ -52,6 +52,8 @@ fn testEd25519SeedAndOpenSSHKeyfile(t:test.Tester)
 	sig, se = priv.Sign(msg)
 	t.expect(se == nil and len(sig) > 64, "PrivateKey.Sign produces wire signature")
 	t.expect(pub.Verify(msg, sig), "PublicKey.Verify accepts valid Ed25519 signature")
+	t.expect(pub.VerifyWithAlgorithm("ssh-ed25519", msg, sig), "VerifyWithAlgorithm accepts matching negotiated algorithm")
+	t.expect(!pub.VerifyWithAlgorithm("rsa-sha2-256", msg, sig), "VerifyWithAlgorithm rejects mismatched negotiated algorithm")
 	t.expect(!pub.Verify(strbytes("tampered"), sig), "PublicKey.Verify rejects tampered message")
 
 	// KnownHosts plain, hashed (|1|...), mismatch, and revoked

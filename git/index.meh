@@ -147,7 +147,7 @@ extend class Repository
 	{
 		if self.bare { ret nil,metadataError("index requires a worktree") }
 		if self.hashBytes != 20 and self.hashBytes != 32 { ret nil,metadataError("invalid index hash width") }
-		path = os.PathJoin(self.gitDir,"index")
+		path = self.indexFilePath()
 		present, e = metadataExists(path); if e != nil { ret nil,e }; if !present { ret new Index,nil }
 		before, e = os.StatInfo(path); if e != nil { ret nil,e }
 		data, e = readFile(path,maxMetadataBytes); if e != nil { ret nil,e }

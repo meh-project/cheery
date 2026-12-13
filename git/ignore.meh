@@ -22,16 +22,20 @@ class IgnoreRule
 	}
 }
 
+const maxWorktreeDepth:int64 = 256
+
 // IgnoreMatcher evaluates Git ignore rules in precedence order (lowest to highest).
 class IgnoreMatcher
 {
 	rules:[]IgnoreRule
 	bytes:int64
+	ignoreCase:bool
 
 	fn init()
 	{
 		self.rules = new([]IgnoreRule)
 		self.bytes = 0
+		self.ignoreCase = false
 	}
 
 	// Parse appends gitignore rules from data scoped to base ("" for repo root
@@ -84,9 +88,9 @@ class IgnoreMatcher
 		ret self.Parse(data, base)
 	}
 
-	// Match reports whether relPath (repo-relative, forward slashes, no leading
-	// or trailing slash) is ignored according to the loaded rules.
-	fn Match(relPath:string, isDir:bool) bool
+	// matchSingle evaluates loaded rules against relPath without checking
+	// ancestor directories.
+	fn matchSingle(relPath:string, isDir:bool) bool
 	{
 		ignored = false
 		for rule = self.rules
@@ -95,30 +99,42 @@ class IgnoreMatcher
 			{
 				continue
 			}
-			if rule.base != ""
+			base = rule.base
+			candidate = relPath
+			if self.ignoreCase
 			{
-				if !strings.HasPrefix(relPath, rule.base)
+				base = strings.ToLower(base)
+				candidate = strings.ToLower(candidate)
+			}
+			if base != ""
+			{
+				if !strings.HasPrefix(candidate, base)
 				{
 					continue
 				}
 			}
-			relative = relPath
-			if rule.base != ""
+			relative = candidate
+			if base != ""
 			{
-				relative = relPath[len(rule.base):len(relPath)]
+				relative = candidate[len(base):len(candidate)]
 			}
 			if relative == ""
 			{
 				continue
 			}
+			pattern = rule.pattern
+			if self.ignoreCase
+			{
+				pattern = strings.ToLower(pattern)
+			}
 			matched = false
 			if rule.anchored
 			{
-				matched = wildmatch(rule.pattern, relative, true)
+				matched = wildmatch(pattern, relative, true)
 			}
 			else
 			{
-				matched = wildmatch(rule.pattern, os.Base(relative), true)
+				matched = wildmatch(pattern, os.Base(relative), true)
 			}
 			if matched
 			{
@@ -126,6 +142,32 @@ class IgnoreMatcher
 			}
 		}
 		ret ignored
+	}
+
+	// Match reports whether relPath (repo-relative, forward slashes, no leading
+	// or trailing slash) is ignored according to the loaded rules, including
+	// when any ancestor directory is ignored.
+	fn Match(relPath:string, isDir:bool) bool
+	{
+		// If any ancestor directory is ignored, Git does not descend into it
+		// so files beneath it are ignored regardless of later negation rules.
+		slash = strings.IndexOf(relPath, "/")
+		for slash > 0
+		{
+			ancestor = relPath[0:slash]
+			if self.matchSingle(ancestor, true)
+			{
+				ret true
+			}
+			rest = relPath[slash + 1:len(relPath)]
+			next = strings.IndexOf(rest, "/")
+			if next < 0
+			{
+				break
+			}
+			slash = slash + 1 + next
+		}
+		ret self.matchSingle(relPath, isDir)
 	}
 }
 
@@ -199,14 +241,14 @@ fn parseIgnoreLine(raw:string, base:string) IgnoreRule, bool
 		}
 	}
 	dirOnly = false
-	if strings.HasSuffix(line, "/")
+	for strings.HasSuffix(line, "/")
 	{
 		dirOnly = true
 		line = line[0:len(line) - 1]
-		if line == ""
-		{
-			ret nil, false
-		}
+	}
+	if line == ""
+	{
+		ret nil, false
 	}
 	anchored = false
 	if strings.HasPrefix(line, "/")
@@ -293,11 +335,12 @@ class walkIgnoreState
 
 	fn walkDir(absDir:string, relDir:string, parentIgnored:bool, depth:int64) error
 	{
-		if depth > maxDeltaDepth
+		if depth > maxWorktreeDepth
 		{
-			ret nil
+			ret metadataError("worktree directory depth exceeds limit")
 		}
 		savedCount = len(self.matcher.rules)
+		savedBytes = self.matcher.bytes
 		if !parentIgnored
 		{
 			base = ""
@@ -305,13 +348,20 @@ class walkIgnoreState
 			{
 				base = relDir + "/"
 			}
-			_ = self.matcher.LoadFile(os.PathJoin(absDir, ".gitignore"), base)
+			le = self.matcher.LoadFile(os.PathJoin(absDir, ".gitignore"), base)
+			if le != nil
+			{
+				self.matcher.rules = self.matcher.rules[0:savedCount]
+				self.matcher.bytes = savedBytes
+				ret le
+			}
 		}
 
 		entries, e = os.Readdir(absDir)
 		if e != nil
 		{
 			self.matcher.rules = self.matcher.rules[0:savedCount]
+			self.matcher.bytes = savedBytes
 			ret nil
 		}
 		sort.Sort(entries)
@@ -335,7 +385,14 @@ class walkIgnoreState
 			}
 			if info.IsDir()
 			{
-				dirIgnored = parentIgnored or self.matcher.Match(childRel, true)
+				// Stop at nested Git repository boundaries (embedded repos)
+				// so their internal files are not reported as untracked files
+				// of the outer repository.
+				if os.Exists(os.PathJoin(childAbs, ".git"))
+				{
+					continue
+				}
+				dirIgnored = parentIgnored or self.matcher.matchSingle(childRel, true)
 				_, hasTracked = self.trackedDirs[childRel]
 				if dirIgnored and !hasTracked
 				{
@@ -350,6 +407,7 @@ class walkIgnoreState
 				if e != nil
 				{
 					self.matcher.rules = self.matcher.rules[0:savedCount]
+					self.matcher.bytes = savedBytes
 					ret e
 				}
 				continue
@@ -364,7 +422,7 @@ class walkIgnoreState
 			{
 				continue
 			}
-			if parentIgnored or self.matcher.Match(childRel, false)
+			if parentIgnored or self.matcher.matchSingle(childRel, false)
 			{
 				append(self.status.ignoredFiles, outPath)
 			}
@@ -375,6 +433,7 @@ class walkIgnoreState
 		}
 
 		self.matcher.rules = self.matcher.rules[0:savedCount]
+		self.matcher.bytes = savedBytes
 		ret nil
 	}
 }
@@ -390,6 +449,11 @@ extend class Repository
 		cfg, ce = self.ReadConfig()
 		if ce == nil and cfg != nil
 		{
+			ic, ice = cfg.Bool("core.ignorecase", false)
+			if ice == nil
+			{
+				matcher.ignoreCase = ic
+			}
 			entry = cfg.Last("core.excludesfile")
 			if entry != nil and entry.value != ""
 			{

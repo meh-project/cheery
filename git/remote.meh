@@ -406,6 +406,11 @@ fn hasCompleteFlush(buf:[]byte) bool
 		{
 			ret true
 		}
+		// 0001 (delim) and 0002 (response-end) have no payload bytes.
+		if n == 1 or n == 2
+		{
+			continue
+		}
 		if n < 4 or at + (n - 4) > len(buf)
 		{
 			ret false
@@ -415,7 +420,119 @@ fn hasCompleteFlush(buf:[]byte) bool
 	ret false
 }
 
+// isValidBranchName validates a remote-advertised branch name against Git
+// check-ref-format rules so hostile symref advertisements cannot escape
+// .git/refs/heads/.
+fn isValidBranchName(name:string) bool
+{
+	if name == "" or len(name) > 255
+	{
+		ret false
+	}
+	if strings.HasPrefix(name, "/") or strings.HasSuffix(name, "/") or strings.HasSuffix(name, ".")
+	{
+		ret false
+	}
+	if strings.Contains(name, "..") or strings.Contains(name, "//") or strings.Contains(name, "@{") or strings.Contains(name, "\\")
+	{
+		ret false
+	}
+	for b = strbytes(name)
+	{
+		if b <= 32 or b == 127 or b == 126 or b == 94 or b == 58 or b == 63 or b == 42 or b == 91
+		{
+			ret false
+		}
+	}
+	for part = strings.Split(name, "/")
+	{
+		if part == "" or part == "." or part == ".." or strings.HasPrefix(part, ".") or strings.HasSuffix(part, ".lock")
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// isSafeRelativeSymlink verifies that linkTarget, resolved lexically from
+// entryPath inside the worktree root, stays within the worktree and never
+// targets .git or uses absolute/NUL paths.
+fn isSafeRelativeSymlink(entryPath:string, linkTarget:string) bool
+{
+	if linkTarget == "" or os.IsAbs(linkTarget) or strings.HasPrefix(linkTarget, "/") or strings.HasPrefix(linkTarget, "\\")
+	{
+		ret false
+	}
+	for b = strbytes(linkTarget)
+	{
+		if b == 0
+		{
+			ret false
+		}
+	}
+	stack = new([]string)
+	parent = os.Dir(entryPath)
+	if parent != "" and parent != "." and parent != "/"
+	{
+		for p = strings.Split(parent, "/")
+		{
+			if p != "" and p != "."
+			{
+				append(stack, p)
+			}
+		}
+	}
+	for seg = strings.Split(strings.Replace(linkTarget, "\\", "/"), "/")
+	{
+		if seg == "" or seg == "."
+		{
+			continue
+		}
+		if seg == ".."
+		{
+			if len(stack) == 0
+			{
+				ret false
+			}
+			stack = stack[0:len(stack) - 1]
+			continue
+		}
+		if strings.ToLower(seg) == ".git"
+		{
+			ret false
+		}
+		append(stack, seg)
+	}
+	ret true
+}
+
+// ensureNoSymlinkAncestor checks that no existing path component between dest
+// and relPath (inclusive) is a symbolic link.
+fn ensureNoSymlinkAncestor(dest:string, relPath:string) error
+{
+	cur = dest
+	for part = strings.Split(relPath, "/")
+	{
+		if part == "" or part == "."
+		{
+			continue
+		}
+		cur = os.PathJoin(cur, part)
+		info, e = os.Lstat(cur)
+		if e == nil
+		{
+			if info.IsSymlink()
+			{
+				ret metadataError("refusing to traverse symlink component: " + relPath)
+			}
+		}
+	}
+	ret nil
+}
+
 // writeWorktreeFromRepo extracts tree entries into dest and writes a valid .git/index.
+// Regular files are written first; symlinks are validated to stay inside dest
+// and created last after verifying no path traverses a symlink.
 fn writeWorktreeFromRepo(repo:Repository, treeID:string, dest:string) error
 {
 	entries, te = repo.ReadTree(treeID)
@@ -424,13 +541,15 @@ fn writeWorktreeFromRepo(repo:Repository, treeID:string, dest:string) error
 		ret te
 	}
 	idx = new Index
+	symlinks = new([]TreeEntry)
+
+	// Pass 1: write all regular files and record gitlinks; defer symlinks.
 	for entry = entries
 	{
 		if !validIndexPath(entry.name)
 		{
 			ret metadataError("unsafe path in cloned tree: " + entry.name)
 		}
-		// Skip submodules (gitlinks) during checkout, still record in index
 		if entry.mode == 0o160000
 		{
 			ie = new IndexEntry
@@ -440,10 +559,20 @@ fn writeWorktreeFromRepo(repo:Repository, treeID:string, dest:string) error
 			append(idx.entries, ie)
 			continue
 		}
+		if entry.mode == 0o120000
+		{
+			append(symlinks, entry)
+			continue
+		}
 		obj, oe = repo.ReadObject(entry.id)
 		if oe != nil or obj.kind != "blob"
 		{
 			ret metadataError("missing blob in cloned pack: " + entry.id)
+		}
+		se = ensureNoSymlinkAncestor(dest, entry.name)
+		if se != nil
+		{
+			ret se
 		}
 		targetPath = os.PathJoin(dest, entry.name)
 		pe = mkdirAll(os.Dir(targetPath), 0o755)
@@ -451,40 +580,29 @@ fn writeWorktreeFromRepo(repo:Repository, treeID:string, dest:string) error
 		{
 			ret pe
 		}
-		if entry.mode == 0o120000
+		perm:int64 = 0o644
+		if entry.mode == 0o100755
 		{
-			linkTarget = str(obj.data, 0, len(obj.data))
-			if !os.IsAbs(linkTarget)
-			{
-				_ = os.Symlink(linkTarget, targetPath)
-			}
+			perm = 0o755
 		}
-		else
+		f, fe = os.OpenFile(targetPath, "w", perm)
+		if fe != nil
 		{
-			perm:int64 = 0o644
-			if entry.mode == 0o100755
-			{
-				perm = 0o755
-			}
-			f, fe = os.OpenFile(targetPath, "w", perm)
-			if fe != nil
-			{
-				ret fe
-			}
-			we = writeAllToFile(f, obj.data)
-			ce = f.close()
-			if we != nil
-			{
-				ret we
-			}
-			if ce != nil
-			{
-				ret ce
-			}
-			if perm == 0o755
-			{
-				_ = os.Chmod(targetPath, 0o755)
-			}
+			ret fe
+		}
+		we = writeAllToFile(f, obj.data)
+		ce = f.close()
+		if we != nil
+		{
+			ret we
+		}
+		if ce != nil
+		{
+			ret ce
+		}
+		if perm == 0o755
+		{
+			_ = os.Chmod(targetPath, 0o755)
 		}
 
 		ie = new IndexEntry
@@ -501,6 +619,48 @@ fn writeWorktreeFromRepo(repo:Repository, treeID:string, dest:string) error
 		}
 		append(idx.entries, ie)
 	}
+
+	// Pass 2: validate and create safe relative symlinks last.
+	for entry = symlinks
+	{
+		obj, oe = repo.ReadObject(entry.id)
+		if oe != nil or obj.kind != "blob"
+		{
+			ret metadataError("missing symlink blob in cloned pack: " + entry.id)
+		}
+		linkTarget = str(obj.data, 0, len(obj.data))
+		if !isSafeRelativeSymlink(entry.name, linkTarget)
+		{
+			ret metadataError("unsafe symlink target in cloned tree: " + entry.name)
+		}
+		se = ensureNoSymlinkAncestor(dest, entry.name)
+		if se != nil
+		{
+			ret se
+		}
+		targetPath = os.PathJoin(dest, entry.name)
+		pe = mkdirAll(os.Dir(targetPath), 0o755)
+		if pe != nil
+		{
+			ret pe
+		}
+		if os.Exists(targetPath)
+		{
+			ret metadataError("symlink collides with existing path in cloned tree: " + entry.name)
+		}
+		le = os.Symlink(linkTarget, targetPath)
+		if le != nil
+		{
+			ret le
+		}
+		ie = new IndexEntry
+		ie.name = entry.name
+		ie.id = entry.id
+		ie.mode = entry.mode
+		ie.size = len(obj.data)
+		append(idx.entries, ie)
+	}
+
 	ret repo.WriteIndex(idx)
 }
 
@@ -540,6 +700,10 @@ fn Clone(rawURL:string, destination:string, opts:CloneOptions) Repository, error
 	if fe != nil
 	{
 		ret nil, fe
+	}
+	if !isValidBranchName(branchName)
+	{
+		ret nil, metadataError("unsafe remote branch name: " + branchName)
 	}
 
 	objects, ue = UnpackPackfile(pack, 20)

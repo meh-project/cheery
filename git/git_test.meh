@@ -187,3 +187,69 @@ fn testPktLineAndPackUnpack(t:test.Tester)
 	}
 	t.expect(foundBlob, "UnpackPackfile recovers delta-compressed blob content")
 }
+
+fn testAuditHardening(t:test.Tester)
+{
+	// 1. Branch name validation blocks path traversal
+	t.expect(isValidBranchName("main"), "main is valid branch")
+	t.expect(isValidBranchName("feature/v1.0-rc1"), "nested branch name is valid")
+	t.expect(!isValidBranchName("../../tmp/pwned"), "rejects .. traversal in branchName")
+	t.expect(!isValidBranchName("/etc/passwd"), "rejects leading slash in branchName")
+	t.expect(!isValidBranchName("foo/.hidden"), "rejects dot-prefixed component")
+	t.expect(!isValidBranchName("foo.lock"), "rejects .lock suffix")
+
+	// 2. Relative symlink escape validation
+	t.expect(isSafeRelativeSymlink("a/b/link", "../c/file"), "in-tree relative symlink allowed")
+	t.expect(!isSafeRelativeSymlink("a/link", "../../../../tmp"), "escaping relative symlink rejected")
+	t.expect(!isSafeRelativeSymlink("link", "/etc/passwd"), "absolute symlink rejected")
+	t.expect(!isSafeRelativeSymlink("link", ".git/hooks/post-checkout"), "symlink targeting .git rejected")
+
+	// 3. hasCompleteFlush handles delim (0001) and response-end (0002)
+	t.expect(hasCompleteFlush(strbytes("000100020000")), "hasCompleteFlush skips 0001/0002 to find 0000")
+
+	// 4. IgnoreMatcher: multiple trailing slashes, ancestor dirs, case-insensitive
+	m = new IgnoreMatcher
+	m.ignoreCase = true
+	_ = m.Parse(strbytes("build//\n*.LOG\n"), "")
+	t.expect(m.Match("build", true), "build// ignores build dir")
+	t.expect(m.Match("build/out.txt", false), "Match catches file beneath ignored ancestor dir")
+	t.expect(m.Match("app.log", false), "core.ignorecase matches *.LOG against app.log")
+
+	// 5. Nested Git repo boundary not walked as untracked files
+	dir = makeGitTestDir("nested")
+	defer removeGitTestDir(dir)
+	os.Run(["git", "-C", dir, "init", "-q"])
+	nested = os.PathJoin(dir, "embedded")
+	os.Run(["git", "-C", dir, "config", "core.ignorecase", "true"])
+	os.Run(["mkdir", "-p", nested])
+	os.Run(["git", "-C", nested, "init", "-q"])
+	os.Writefile(os.PathJoin(nested, "inner.txt"), "nested\n")
+	os.Writefile(os.PathJoin(dir, "outer.txt"), "outer\n")
+	repo, oe = Open(dir)
+	t.expect(oe == nil, "open outer repo")
+	st, ste = repo.WalkWorktreeStatus("")
+	t.expect(ste == nil, "walk outer repo")
+	t.expect(containsString(st.untrackedFiles, "outer.txt"), "outer.txt reported untracked")
+	t.expect(!containsString(st.untrackedFiles, "embedded/inner.txt"), "embedded git repo files not reported untracked")
+
+	// 6. EncodeIndex fails closed on sparse/split extensions and duplicate (name, stage)
+	sparseIdx = new Index
+	sparseIdx.sparse = true
+	_, se1 = EncodeIndex(sparseIdx, 20)
+	t.expect(se1 != nil, "EncodeIndex refuses sparse index")
+
+	splitIdx = new Index
+	splitIdx.link = bytes(20)
+	_, se2 = EncodeIndex(splitIdx, 20)
+	t.expect(se2 != nil, "EncodeIndex refuses split index")
+
+	dupIdx = new Index
+	e1 = new IndexEntry
+	e1.name = "a.txt"; e1.id = "0123456789abcdef0123456789abcdef01234567"; e1.mode = 0o100644; e1.stage = 0
+	e2 = new IndexEntry
+	e2.name = "a.txt"; e2.id = "0123456789abcdef0123456789abcdef01234567"; e2.mode = 0o100644; e2.stage = 0
+	append(dupIdx.entries, e1)
+	append(dupIdx.entries, e2)
+	_, se3 = EncodeIndex(dupIdx, 20)
+	t.expect(se3 != nil, "EncodeIndex rejects duplicate (name, stage)")
+}

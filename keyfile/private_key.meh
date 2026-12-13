@@ -183,20 +183,38 @@ fn ParseOpenSSHPrivateKey(pemText:string) PrivateKey, error
 	{
 		ret nil, error("keyfile: unsupported OpenSSH private key type: " + keyType)
 	}
-	_, po, ke2 = ReadBytes(privSection, po)
-	if ke2 != nil
+	privPubBytes, po, ke2 = ReadBytes(privSection, po)
+	if ke2 != nil or len(privPubBytes) != 32
 	{
-		ret nil, ke2
+		ret nil, error("keyfile: invalid ed25519 embedded public key length")
 	}
 	privBytes, po, ke3 = ReadBytes(privSection, po)
 	if ke3 != nil or len(privBytes) != 64
 	{
 		ret nil, error("keyfile: invalid ed25519 private key length")
 	}
-	comment, _, ke4 = ReadString(privSection, po)
+	// Verify that the trailing 32 bytes of privBytes match the embedded public key.
+	if !crypto.ConstantTimeEqual(privBytes[32:64], privPubBytes)
+	{
+		ret nil, error("keyfile: ed25519 private key public-half mismatch")
+	}
+	comment, po, ke4 = ReadString(privSection, po)
 	if ke4 != nil
 	{
 		ret nil, ke4
+	}
+	// Verify deterministic OpenSSH trailing padding sequence: 1, 2, 3, ...
+	padCount = len(privSection) - po
+	if padCount > 255
+	{
+		ret nil, error("keyfile: OpenSSH private key padding exceeds block size")
+	}
+	for i = 0; i < padCount; i += 1
+	{
+		if privSection[po + i] != byte(i + 1)
+		{
+			ret nil, error("keyfile: invalid OpenSSH private key padding byte")
+		}
 	}
 
 	seed = bytes(32)
@@ -213,6 +231,12 @@ fn ParseOpenSSHPrivateKey(pemText:string) PrivateKey, error
 	if pke != nil
 	{
 		ret nil, pke
+	}
+	// Verify outer public key blob matches the private section's public key.
+	expectedBlob, ebe = EncodeEd25519Blob(privPubBytes)
+	if ebe != nil or !crypto.ConstantTimeEqual(pubKey.blob, expectedBlob)
+	{
+		ret nil, error("keyfile: OpenSSH outer public key does not match private key")
 	}
 	pubKey.comment = comment
 	ret new PrivateKey("ssh-ed25519", pubKey, edKey, comment), nil

@@ -252,22 +252,35 @@ fn repoRelativePrefix(repo:git.Repository, root:string) string
 	ret ""
 }
 
-// loadGitIgnoredPaths inspects the enclosing Git repository via the native
-// git module for untracked ignored files and directories under root so the
-// walker respects .gitignore (including nested .gitignore and .git/info/exclude)
-// while still scanning tracked files that match .gitignore.
-fn loadGitIgnoredPaths(root:string) map[string]bool, map[string]bool
+// loadGitWorktreeStatus computes WorktreeStatus once per directory scan so
+// ignored-path filtering and Git hygiene checks share a single walk.
+fn loadGitWorktreeStatus(root:string, noGit:bool) git.WorktreeStatus
 {
-	ignoredFiles = new(map[string]bool)
-	ignoredDirs = new(map[string]bool)
+	if noGit
+	{
+		ret nil
+	}
 	repo, ok = openGitWorktree(root)
 	if !ok
 	{
-		ret ignoredFiles, ignoredDirs
+		ret nil
 	}
 	subpath = strings.TrimSuffix(repoRelativePrefix(repo, root), "/")
 	status, e = repo.WalkWorktreeStatus(subpath)
-	if e != nil or status == nil
+	if e != nil
+	{
+		ret nil
+	}
+	ret status
+}
+
+// buildGitIgnoredSets converts a precomputed WorktreeStatus into lookup maps
+// for the directory walker.
+fn buildGitIgnoredSets(status:git.WorktreeStatus) map[string]bool, map[string]bool
+{
+	ignoredFiles = new(map[string]bool)
+	ignoredDirs = new(map[string]bool)
+	if status == nil
 	{
 		ret ignoredFiles, ignoredDirs
 	}
@@ -291,21 +304,10 @@ fn loadGitIgnoredPaths(root:string) map[string]bool, map[string]bool
 }
 
 // scanGitHygiene checks for sensitive files that are tracked, staged, or
-// untracked without a matching .gitignore entry using the native git module.
-fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, result:ScanResult)
+// untracked without a matching .gitignore entry using a precomputed WorktreeStatus.
+fn scanGitHygiene(root:string, opts:ScanOptions, ignore:IgnoreRules, status:git.WorktreeStatus, result:ScanResult)
 {
-	if opts.noGit
-	{
-		ret
-	}
-	repo, ok = openGitWorktree(root)
-	if !ok
-	{
-		ret
-	}
-	subpath = strings.TrimSuffix(repoRelativePrefix(repo, root), "/")
-	status, se = repo.WalkWorktreeStatus(subpath)
-	if se != nil or status == nil
+	if opts.noGit or status == nil
 	{
 		ret
 	}

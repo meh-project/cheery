@@ -113,6 +113,7 @@ class Session
 	closed:bool
 	exitStatus:int64
 	stderrBuf:[]byte
+	readQueue:[][]byte
 
 	fn init(tr:Transport, localID:int64, remoteID:int64, localWin:int64, remoteWin:int64, remoteMaxPkt:int64)
 	{
@@ -126,6 +127,91 @@ class Session
 		self.closed = false
 		self.exitStatus = -1
 		self.stderrBuf = new([]byte)
+		self.readQueue = new([][]byte)
+	}
+
+	// handleIncomingPacket processes any asynchronous channel packet (buffering
+	// stdout chunks into readQueue so nothing is dropped while waiting on writes).
+	fn handleIncomingPacket(pkt:[]byte) error
+	{
+		if len(pkt) == 0
+		{
+			ret nil
+		}
+		msg = pkt[0]
+		if msg == sshMsgChannelData
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 != nil { ret e1 }
+			chunk, _, e2 = keyfile.ReadBytes(pkt, off)
+			if e2 != nil { ret e2 }
+			self.consumeWindow(len(chunk))
+			append(self.readQueue, chunk)
+			ret nil
+		}
+		if msg == sshMsgChannelExtendedData
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 == nil
+			{
+				_, off, e2 = keyfile.ReadU32(pkt, off)
+				if e2 == nil
+				{
+					chunk, _, e3 = keyfile.ReadBytes(pkt, off)
+					if e3 == nil
+					{
+						self.consumeWindow(len(chunk))
+						for b = chunk
+						{
+							append(self.stderrBuf, b)
+						}
+					}
+				}
+			}
+			ret nil
+		}
+		if msg == sshMsgChannelWindowAdjust
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 == nil
+			{
+				add, _, e2 = keyfile.ReadU32(pkt, off)
+				if e2 == nil
+				{
+					self.remoteWindow += add
+				}
+			}
+			ret nil
+		}
+		if msg == sshMsgChannelRequest
+		{
+			_, off, e1 = keyfile.ReadU32(pkt, 1)
+			if e1 == nil
+			{
+				reqType, off, e2 = keyfile.ReadString(pkt, off)
+				if e2 == nil and reqType == "exit-status" and off + 5 <= len(pkt)
+				{
+					code, _, e3 = keyfile.ReadU32(pkt, off + 1)
+					if e3 == nil
+					{
+						self.exitStatus = code
+					}
+				}
+			}
+			ret nil
+		}
+		if msg == sshMsgChannelEOF
+		{
+			self.eofReceived = true
+			ret nil
+		}
+		if msg == sshMsgChannelClose
+		{
+			self.eofReceived = true
+			self.closed = true
+			ret nil
+		}
+		ret nil
 	}
 
 	// Start executes command on the remote host over this session channel.
@@ -186,21 +272,13 @@ class Session
 				{
 					ret pe
 				}
-				if pkt[0] == sshMsgChannelWindowAdjust
+				he = self.handleIncomingPacket(pkt)
+				if he != nil
 				{
-					_, off, e1 = keyfile.ReadU32(pkt, 1)
-					if e1 == nil
-					{
-						add, _, e2 = keyfile.ReadU32(pkt, off)
-						if e2 == nil
-						{
-							self.remoteWindow += add
-						}
-					}
+					ret he
 				}
-				else if pkt[0] == sshMsgChannelClose
+				if self.closed
 				{
-					self.closed = true
 					ret error("ssh: remote closed channel during write")
 				}
 			}
@@ -241,6 +319,12 @@ class Session
 	// Returns (data, eof, error). Stderr is captured in self.stderrBuf.
 	fn ReadChunk() []byte, bool, error
 	{
+		if len(self.readQueue) > 0
+		{
+			chunk = self.readQueue[0]
+			self.readQueue = self.readQueue[1:len(self.readQueue)]
+			ret chunk, false, nil
+		}
 		if self.eofReceived or self.closed
 		{
 			ret bytes(0), true, nil
@@ -252,76 +336,19 @@ class Session
 			{
 				ret nil, false, pe
 			}
-			msg = pkt[0]
-			if msg == sshMsgChannelData
+			he = self.handleIncomingPacket(pkt)
+			if he != nil
 			{
-				_, off, e1 = keyfile.ReadU32(pkt, 1)
-				if e1 != nil { ret nil, false, e1 }
-				chunk, _, e2 = keyfile.ReadBytes(pkt, off)
-				if e2 != nil { ret nil, false, e2 }
-				self.consumeWindow(len(chunk))
+				ret nil, false, he
+			}
+			if len(self.readQueue) > 0
+			{
+				chunk = self.readQueue[0]
+				self.readQueue = self.readQueue[1:len(self.readQueue)]
 				ret chunk, false, nil
 			}
-			if msg == sshMsgChannelExtendedData
+			if self.eofReceived or self.closed
 			{
-				_, off, e1 = keyfile.ReadU32(pkt, 1)
-				if e1 == nil
-				{
-					_, off, e2 = keyfile.ReadU32(pkt, off)
-					if e2 == nil
-					{
-						chunk, _, e3 = keyfile.ReadBytes(pkt, off)
-						if e3 == nil
-						{
-							self.consumeWindow(len(chunk))
-							for b = chunk
-							{
-								append(self.stderrBuf, b)
-							}
-						}
-					}
-				}
-				continue
-			}
-			if msg == sshMsgChannelWindowAdjust
-			{
-				_, off, e1 = keyfile.ReadU32(pkt, 1)
-				if e1 == nil
-				{
-					add, _, e2 = keyfile.ReadU32(pkt, off)
-					if e2 == nil
-					{
-						self.remoteWindow += add
-					}
-				}
-				continue
-			}
-			if msg == sshMsgChannelRequest
-			{
-				_, off, e1 = keyfile.ReadU32(pkt, 1)
-				if e1 == nil
-				{
-					reqType, off, e2 = keyfile.ReadString(pkt, off)
-					if e2 == nil and reqType == "exit-status" and off + 5 <= len(pkt)
-					{
-						code, _, e3 = keyfile.ReadU32(pkt, off + 1)
-						if e3 == nil
-						{
-							self.exitStatus = code
-						}
-					}
-				}
-				continue
-			}
-			if msg == sshMsgChannelEOF
-			{
-				self.eofReceived = true
-				ret bytes(0), true, nil
-			}
-			if msg == sshMsgChannelClose
-			{
-				self.eofReceived = true
-				self.closed = true
 				ret bytes(0), true, nil
 			}
 		}
@@ -371,6 +398,41 @@ fn buildPubkeySignData(sessionID:[]byte, user:string, algName:string, pubBlob:[]
 	keyfile.AppendString(out, algName)
 	keyfile.AppendBytes(out, pubBlob)
 	ret out
+}
+
+// probePubkeyAuth performs the RFC 4252 §7 two-step publickey probe
+// (have_sig = false) so we only invoke ssh-agent / hardware keys after the
+// server confirms the key is acceptable via SSH_MSG_USERAUTH_PK_OK.
+fn probePubkeyAuth(tr:Transport, user:string, algName:string, pubBlob:[]byte) bool, error
+{
+	req = new([]byte)
+	append(req, sshMsgUserauthRequest)
+	keyfile.AppendString(req, user)
+	keyfile.AppendString(req, "ssh-connection")
+	keyfile.AppendString(req, "publickey")
+	appendBool(req, false)
+	keyfile.AppendString(req, algName)
+	keyfile.AppendBytes(req, pubBlob)
+
+	e = tr.writePacket(req)
+	if e != nil
+	{
+		ret false, e
+	}
+	resp, re = tr.readPacket()
+	if re != nil
+	{
+		ret false, re
+	}
+	if resp[0] == sshMsgUserauthPkOk
+	{
+		ret true, nil
+	}
+	if resp[0] == sshMsgUserauthFailure
+	{
+		ret false, nil
+	}
+	ret false, error("ssh: unexpected userauth probe response")
 }
 
 fn tryPubkeyAuth(tr:Transport, user:string, algName:string, pubBlob:[]byte, sigBlob:[]byte) bool, error
@@ -450,6 +512,15 @@ fn authenticate(tr:Transport, cfg:ClientConfig) error
 					{
 						continue
 					}
+					accepted, pe = probePubkeyAuth(tr, cfg.user, algName, id.blob)
+					if pe != nil
+					{
+						ret pe
+					}
+					if !accepted
+					{
+						continue
+					}
 					signData = buildPubkeySignData(tr.sessionID, cfg.user, algName, id.blob)
 					sig, se = agent.Sign(id.blob, signData, flags)
 					if se != nil
@@ -486,6 +557,15 @@ fn authenticate(tr:Transport, cfg:ClientConfig) error
 	}
 	for pk = keys
 	{
+		accepted, pe = probePubkeyAuth(tr, cfg.user, pk.keyType, pk.publicKey.blob)
+		if pe != nil
+		{
+			ret pe
+		}
+		if !accepted
+		{
+			continue
+		}
 		signData = buildPubkeySignData(tr.sessionID, cfg.user, pk.keyType, pk.publicKey.blob)
 		sig, se = pk.Sign(signData)
 		if se != nil

@@ -70,6 +70,10 @@ fn EncodeIndex(index:Index, hashBytes:int64) []byte, error
 	{
 		ret nil, metadataError("nil index")
 	}
+	if hasUnsupportedWriteExtension(index)
+	{
+		ret nil, metadataError("refusing to rewrite sparse or split index (unsupported extension)")
+	}
 	if len(index.entries) > maxIndexEntries
 	{
 		ret nil, metadataError("index entry count exceeds limit")
@@ -79,9 +83,13 @@ fn EncodeIndex(index:Index, hashBytes:int64) []byte, error
 	version:int64 = 2
 	for entry = index.entries
 	{
-		if entry == nil or entry.mode == 0o40000
+		if entry == nil
 		{
 			continue
+		}
+		if entry.mode == 0o40000
+		{
+			ret nil, metadataError("refusing to rewrite sparse directory index entry")
 		}
 		if entry.skipWorktree or entry.intentToAdd
 		{
@@ -90,6 +98,13 @@ fn EncodeIndex(index:Index, hashBytes:int64) []byte, error
 		append(sorted, entry)
 	}
 	sort.TimSort(sorted, indexLess)
+	for i = 1; i < len(sorted); i += 1
+	{
+		if sorted[i].name == sorted[i - 1].name and sorted[i].stage == sorted[i - 1].stage
+		{
+			ret nil, metadataError("duplicate index entry: " + sorted[i].name)
+		}
+	}
 
 	out = new([]byte)
 	// Header: "DIRC" + version + entry count
@@ -203,9 +218,113 @@ fn writeAllToFile(file:os.File, data:[]byte) error
 	ret nil
 }
 
+// hasUnsupportedWriteExtension reports whether index uses sparse (sdir) or
+// split (link) extensions that cannot be safely downgraded on write.
+fn hasUnsupportedWriteExtension(index:Index) bool
+{
+	if index == nil
+	{
+		ret false
+	}
+	if index.sparse or index.link != nil
+	{
+		ret true
+	}
+	for ext = index.extensions
+	{
+		if ext == "sdir" or ext == "link"
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// writeAllToFd writes all bytes of data to an open file descriptor.
+fn writeAllToFd(fd:int64, data:[]byte) error
+{
+	at:int64 = 0
+	for at < len(data)
+	{
+		n, e = os.Write(fd, data[at:len(data)])
+		if e != nil
+		{
+			ret e
+		}
+		if n <= 0 or n > len(data) - at
+		{
+			ret metadataError("short index write")
+		}
+		at += n
+	}
+	ret nil
+}
+
+// acquireIndexLock atomically creates lockPath using O_CREAT|O_EXCL|O_WRONLY.
+fn acquireIndexLock(lockPath:string) int64, error
+{
+	fd, errno = syscallCreateExclusive(lockPath, 0o644)
+	if errno != 0
+	{
+		ret -1, metadataError("could not acquire index.lock: " + syscallError(-errno).str())
+	}
+	ret fd, nil
+}
+
+// commitIndexLock writes encoded index bytes to lockFd, fsyncs, closes, and
+// atomically renames lockPath onto indexPath. Removes lockPath on any failure.
+fn commitIndexLock(lockFd:int64, lockPath:string, indexPath:string, data:[]byte) error
+{
+	we = writeAllToFd(lockFd, data)
+	fe:error = nil
+	if we == nil
+	{
+		fe = os.Flush(lockFd)
+	}
+	ce = os.Close(lockFd)
+	if we != nil
+	{
+		_ = os.Remove(lockPath)
+		ret we
+	}
+	if fe != nil
+	{
+		_ = os.Remove(lockPath)
+		ret fe
+	}
+	if ce != nil
+	{
+		_ = os.Remove(lockPath)
+		ret ce
+	}
+	re = os.Rename(lockPath, indexPath)
+	if re != nil
+	{
+		_ = os.Remove(lockPath)
+		ret re
+	}
+	ret nil
+}
+
 extend class Repository
 {
-	// WriteIndex atomically writes index to <gitDir>/index using <gitDir>/index.lock.
+	// indexFilePath returns GIT_INDEX_FILE when set, otherwise <gitDir>/index.
+	fn indexFilePath() string
+	{
+		envPath, ok = os.Getenv("GIT_INDEX_FILE")
+		if ok and envPath != ""
+		{
+			if os.IsAbs(envPath)
+			{
+				ret envPath
+			}
+			ret relativePath(self.root, envPath)
+		}
+		ret os.PathJoin(self.gitDir, "index")
+	}
+
+	// WriteIndex atomically writes index to the active index file using an
+	// O_CREAT|O_EXCL lockfile and fsync before rename.
 	fn WriteIndex(index:Index) error
 	{
 		if self.bare
@@ -217,45 +336,20 @@ extend class Repository
 		{
 			ret e
 		}
-		lockPath = os.PathJoin(self.gitDir, "index.lock")
-		indexPath = os.PathJoin(self.gitDir, "index")
-
-		tmpFile, tmpPath, te = os.CreateTemp(self.gitDir, "index.tmp-*", 0o644)
-		if te != nil
-		{
-			ret te
-		}
-		we = writeAllToFile(tmpFile, data)
-		ce = tmpFile.close()
-		if we != nil
-		{
-			_ = os.Remove(tmpPath)
-			ret we
-		}
-		if ce != nil
-		{
-			_ = os.Remove(tmpPath)
-			ret ce
-		}
-		// Acquire index.lock atomically via hard link.
-		le = os.Link(tmpPath, lockPath)
-		_ = os.Remove(tmpPath)
+		indexPath = self.indexFilePath()
+		lockPath = indexPath + ".lock"
+		lockFd, le = acquireIndexLock(lockPath)
 		if le != nil
 		{
-			ret metadataError("could not acquire index.lock: " + le.str())
+			ret le
 		}
-		re = os.Rename(lockPath, indexPath)
-		if re != nil
-		{
-			_ = os.Remove(lockPath)
-			ret re
-		}
-		ret nil
+		ret commitIndexLock(lockFd, lockPath, indexPath, data)
 	}
 
 	// RemoveFromIndex removes all index entries matching paths (like
 	// `git rm --cached`) without touching files in the working tree.
-	// Returns the number of entries removed.
+	// Acquires index.lock BEFORE reading the index to prevent read-modify-write
+	// races with concurrent Git processes, and fails closed on sparse/split indexes.
 	fn RemoveFromIndex(paths:[]string) int64, error
 	{
 		if self.bare
@@ -275,11 +369,29 @@ extend class Repository
 		{
 			ret 0, nil
 		}
+
+		indexPath = self.indexFilePath()
+		lockPath = indexPath + ".lock"
+		lockFd, le = acquireIndexLock(lockPath)
+		if le != nil
+		{
+			ret 0, le
+		}
+
 		idx, ie = self.ReadIndex()
 		if ie != nil
 		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
 			ret 0, ie
 		}
+		if hasUnsupportedWriteExtension(idx)
+		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
+			ret 0, metadataError("refusing to modify sparse or split index (unsupported extension)")
+		}
+
 		updated = new Index
 		removed:int64 = 0
 		for entry = idx.entries
@@ -294,12 +406,21 @@ extend class Repository
 		}
 		if removed == 0
 		{
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
 			ret 0, nil
 		}
-		we = self.WriteIndex(updated)
-		if we != nil
+		data, ee = EncodeIndex(updated, self.hashBytes)
+		if ee != nil
 		{
-			ret 0, we
+			_ = os.Close(lockFd)
+			_ = os.Remove(lockPath)
+			ret 0, ee
+		}
+		ce = commitIndexLock(lockFd, lockPath, indexPath, data)
+		if ce != nil
+		{
+			ret 0, ce
 		}
 		ret removed, nil
 	}

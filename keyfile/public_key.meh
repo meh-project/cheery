@@ -46,8 +46,20 @@ class PublicKey
 	// Supports ssh-ed25519, rsa-sha2-256, and rsa-sha2-512.
 	fn Verify(message:[]byte, sigBlob:[]byte) bool
 	{
+		ret self.VerifyWithAlgorithm("", message, sigBlob)
+	}
+
+	// VerifyWithAlgorithm checks an SSH wire-format signature blob against
+	// message and, when expectedAlg is non-empty, requires the signature
+	// algorithm (and host key type) to match the negotiated algorithm.
+	fn VerifyWithAlgorithm(expectedAlg:string, message:[]byte, sigBlob:[]byte) bool
+	{
 		sigAlg, next, e1 = ReadString(sigBlob, 0)
 		if e1 != nil
+		{
+			ret false
+		}
+		if expectedAlg != "" and sigAlg != expectedAlg
 		{
 			ret false
 		}

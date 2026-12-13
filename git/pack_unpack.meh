@@ -137,7 +137,7 @@ fn UnpackPackfile(pack:[]byte, hashBytes:int64) map[string]Object, error
 		refBase = ""
 		if kind == 6
 		{
-			// OBJ_OFS_DELTA: negative relative offset
+			// OBJ_OFS_DELTA: negative relative offset (bounded to prevent overflow)
 			if at >= bodyEnd
 			{
 				ret new(map[string]Object), metadataError("truncated OFS_DELTA offset")
@@ -145,15 +145,25 @@ fn UnpackPackfile(pack:[]byte, hashBytes:int64) map[string]Object, error
 			b = int64(pack[at])
 			at += 1
 			dist = b & 127
+			steps:int64 = 0
 			for (b & 128) != 0
 			{
-				if at >= bodyEnd
+				steps += 1
+				if steps > 8 or at >= bodyEnd
 				{
-					ret new(map[string]Object), metadataError("truncated OFS_DELTA offset")
+					ret new(map[string]Object), metadataError("invalid OFS_DELTA offset")
 				}
 				b = int64(pack[at])
 				at += 1
+				if dist > entryOffset
+				{
+					ret new(map[string]Object), metadataError("OFS_DELTA offset exceeds entry offset")
+				}
 				dist = ((dist + 1) << 7) | (b & 127)
+			}
+			if dist <= 0 or dist > entryOffset - 12
+			{
+				ret new(map[string]Object), metadataError("OFS_DELTA base offset out of pack bounds")
 			}
 			ofsBase = entryOffset - dist
 		}

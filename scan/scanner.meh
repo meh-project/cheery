@@ -33,12 +33,8 @@ fn ScanDirectory(opts:ScanOptions) ScanResult, error
 		ret result, nil
 	}
 
-	gitIgnoredFiles = new(map[string]bool)
-	gitIgnoredDirs = new(map[string]bool)
-	if !opts.noGit
-	{
-		gitIgnoredFiles, gitIgnoredDirs = loadGitIgnoredPaths(opts.root)
-	}
+	gitStatus = loadGitWorktreeStatus(opts.root, opts.noGit)
+	gitIgnoredFiles, gitIgnoredDirs = buildGitIgnoredSets(gitStatus)
 
 	we = filepath.Walk(opts.root, fn (fullPath:string, info:os.FileInfo, walkErr:error) error
 	{
@@ -111,8 +107,8 @@ fn ScanDirectory(opts:ScanOptions) ScanResult, error
 		ret result, we
 	}
 
-	// Run Git tracked/unignored hygiene checks.
-	scanGitHygiene(opts.root, opts, ignore, result)
+	// Run Git tracked/unignored hygiene checks using the shared WorktreeStatus.
+	scanGitHygiene(opts.root, opts, ignore, gitStatus, result)
 
 	filterAndSortFindings(result, opts)
 	ret result, nil
