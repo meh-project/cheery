@@ -2,7 +2,7 @@
 @inc strings
 @inc scan
 
-const cheeryVersion:string = "0.5.0"
+const cheeryVersion:string = "0.5.1"
 
 fn main()
 {
